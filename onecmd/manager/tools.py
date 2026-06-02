@@ -955,6 +955,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
      "input_schema": _schema()},
 ]
 
+# Read-only subset — tools with no side effects on terminals, tasks, memory,
+# cron, or services. Used when the agent is only meant to report/analyze (e.g.
+# summarizing a completed background task) and must NOT keep taking actions.
+READ_ONLY_TOOL_NAMES: frozenset[str] = frozenset({
+    "list_terminals", "read_terminal", "list_tasks", "list_memories",
+    "list_skills", "read_skill", "send_message_to_user", "list_cron_jobs",
+    "detect_crashes", "check_resources",
+})
+READ_ONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    s for s in TOOL_SCHEMAS if s["name"] in READ_ONLY_TOOL_NAMES
+]
+
 
 # ---------------------------------------------------------------------------
 # Pre-dispatch hooks — auto-fix preconditions instead of blocking

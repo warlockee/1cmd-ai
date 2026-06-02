@@ -40,7 +40,7 @@ from onecmd.manager import memory
 from onecmd.manager.llm import ProviderManager
 from onecmd.manager.skills import ensure_skills
 from onecmd.manager.tasks import _next_task_id
-from onecmd.manager.tools import TOOL_SCHEMAS, dispatch
+from onecmd.manager.tools import TOOL_SCHEMAS, READ_ONLY_TOOL_SCHEMAS, dispatch
 
 logger = logging.getLogger(__name__)
 
@@ -349,7 +349,11 @@ class Agent:
             self._notify(chat_id, result)
             return
         try:
-            reply = strip_markdown(self._handle_locked(chat_id, result))
+            # A background task just finished: let the agent summarize the
+            # outcome, but expose only read-only tools so it reports instead of
+            # kicking off more work (new tasks, commands, etc.).
+            reply = strip_markdown(self._handle_locked(
+                chat_id, result, tools=READ_ONLY_TOOL_SCHEMAS))
             self._notify(chat_id, reply)
         except Exception as e:
             logger.error("Task result handling error: %s", e)
@@ -376,8 +380,16 @@ class Agent:
                 _clean_orphans(conv)
             return conv
 
-    def _handle_locked(self, chat_id: int, text: str) -> str:
-        """Core agent loop (called with per-chat lock held)."""
+    def _handle_locked(self, chat_id: int, text: str,
+                       tools: list[dict[str, Any]] | None = None) -> str:
+        """Core agent loop (called with per-chat lock held).
+
+        ``tools`` overrides the tool schemas offered to the LLM; defaults to the
+        full set. Pass a restricted set (e.g. read-only) to keep the agent from
+        taking further actions when it should only analyze/report.
+        """
+        if tools is None:
+            tools = TOOL_SCHEMAS
         conv = self._get_conversation(chat_id)
         conv.append({"role": "user", "content": text})
         logger.info("Processing message from %d: %s", chat_id, text[:100])
@@ -424,7 +436,7 @@ class Agent:
 
                 try:
                     serialized, text_parts, tool_uses, stop = provider.chat(
-                        model, system_prompt, TOOL_SCHEMAS, conv,
+                        model, system_prompt, tools, conv,
                         max_tokens=provider.default_max_tokens)
                 except Exception as api_err:
                     if not _is_retriable_error(api_err):
@@ -443,7 +455,7 @@ class Agent:
                     self._notify(chat_id, f"Switched to {prev_name} ({reason}).")
                     serialized, text_parts, tool_uses, stop = \
                         provider.chat(model, system_prompt,
-                                      TOOL_SCHEMAS, conv,
+                                      tools, conv,
                                       max_tokens=provider.default_max_tokens)
 
                 conv.append({"role": "assistant", "content": serialized})
