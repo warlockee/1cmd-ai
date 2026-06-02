@@ -318,7 +318,7 @@ class CronEngine:
             pm = ProviderManager()
             provider = pm.active
             model_defaults = {
-                "google": "gemini-3-flash-preview",
+                "google": "gemini-3.5-flash",
                 "anthropic": "claude-sonnet-4-20250514",
                 "openai-codex": "gpt-5.3-codex",
             }

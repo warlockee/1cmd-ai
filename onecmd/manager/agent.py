@@ -481,7 +481,7 @@ class Agent:
             return self._config.mgr_model
         name = self._providers.active_name
         defaults = {
-            "google": "gemini-3-flash-preview",
+            "google": "gemini-3.5-flash",
             "anthropic": "claude-sonnet-4-20250514",
             "anthropic-oauth": "claude-sonnet-4-20250514",
             "openai-codex": "gpt-5.3-codex",

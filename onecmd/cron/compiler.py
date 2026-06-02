@@ -73,7 +73,7 @@ def _compile_with_llm(description: str, config: Config | None) -> dict[str, Any]
         if provider.name == "anthropic":
             model = "claude-sonnet-4-20250514"
         elif provider.name == "google":
-            model = "gemini-2.5-flash"
+            model = "gemini-3.5-flash"
         else:
             model = "claude-sonnet-4-20250514"
 
