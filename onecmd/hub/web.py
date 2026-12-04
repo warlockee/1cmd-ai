@@ -5,11 +5,14 @@
   GET  /agent.py       the agent (no secrets in it)
   POST /api/join       {token, inventory} -> {id, secret, name}
   POST /api/heartbeat  Bearer id.secret; {inventory?, metrics?} -> {interval, agent_sha256}
+  POST /api/poll       Bearer; held open up to 25 s -> {job: {id, cmd, timeout} | null}
+  POST /api/result     Bearer; {id, exit, output, seconds}
   GET  /update.sh      replaces the agent on an already-joined machine (keeps its identity)
   GET  /dash           resource dashboard (owner only; sign in with the link from .dash)
 """
 from __future__ import annotations
 
+import json
 import re
 import shlex
 from pathlib import Path
@@ -18,7 +21,10 @@ from typing import Any, Awaitable, Callable
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
+import asyncio
+
 from onecmd.hub import dashpage
+from onecmd.hub.jobs import Broker
 from onecmd.hub.machines import (DASH_SESSION_TTL, HEARTBEAT_INTERVAL, GuessLimiter, Machine,
                                  Registry)
 
@@ -136,8 +142,12 @@ def current_agent_sha() -> str:
     return hashlib.sha256(AGENT_FILE.read_bytes()).hexdigest()
 
 
+POLL_HOLD = 25.0       # seconds a poll stays open; keep under the proxy's read timeout
+
+
 def create_app(registry: Registry, public_url: str,
-               on_joined: JoinedFn | None = None) -> FastAPI:
+               on_joined: JoinedFn | None = None, broker: Broker | None = None,
+               poll_hold: float = POLL_HOLD) -> FastAPI:
     app = FastAPI(title="1cmd hub", docs_url=None, redoc_url=None, openapi_url=None)
     guesses = GuessLimiter(registry._clock)
     agent_sha = current_agent_sha()
@@ -188,7 +198,7 @@ def create_app(registry: Registry, public_url: str,
         machines = [{"name": m.name, "online": m.online(now),
                      "last_seen_ago": max(0, round(now - m.last_seen)),
                      "inventory": {k: m.inventory.get(k) for k in ("gpus", "cpus", "mem_mb", "os", "docker")},
-                     "labels": list(m.labels), "metrics": m.metrics,
+                     "labels": list(m.labels), "metrics": m.metrics, "exec_ok": m.exec_ok,
                      "agent_current": bool(m.metrics) and m.metrics.get("agent_sha") == agent_sha[:12]}
                     for m in registry.list()]
         return JSONResponse({"machines": machines, "pending": len(registry.list(pending=True)),
@@ -240,6 +250,42 @@ def create_app(registry: Registry, public_url: str,
             await on_joined(machine)
         return {"id": machine.id, "secret": secret, "name": machine.name,
                 "pending": not machine.approved, "interval": HEARTBEAT_INTERVAL}
+
+    def _machine(authorization: str) -> str:
+        scheme, _, cred = authorization.partition(" ")
+        mid = registry.authenticate(cred) if scheme.lower() == "bearer" else None
+        if mid is None:
+            raise HTTPException(401, "unknown machine")
+        return mid
+
+    @app.post("/api/poll")
+    async def poll(authorization: str = Header(default="")) -> dict[str, Any]:
+        mid = _machine(authorization)
+        if broker is None:
+            raise HTTPException(404, "remote commands are not enabled on this hub")
+        deadline = asyncio.get_running_loop().time() + poll_hold
+        while True:
+            # Checked on every pass: turning a machine off stops jobs already queued for it.
+            job = broker.take(mid) if registry.may_exec(mid) else None
+            if job is not None or asyncio.get_running_loop().time() >= deadline:
+                return {"job": job}
+            await asyncio.sleep(0.2)
+
+    @app.post("/api/result")
+    async def result(request: Request, authorization: str = Header(default="")) -> dict[str, Any]:
+        mid = _machine(authorization)
+        raw = await request.body()
+        if len(raw) > 256 * 1024:
+            raise HTTPException(413, "body too large")
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise HTTPException(400, "invalid JSON") from None
+        if broker is None or not isinstance(data, dict):
+            raise HTTPException(400, "invalid result")
+        ok = broker.finish(mid, str(data.get("id", "")), data.get("exit"), data.get("output"),
+                           data.get("seconds"))
+        return {"ok": ok}
 
     @app.post("/api/heartbeat")
     async def heartbeat(request: Request, authorization: str = Header(default="")) -> dict[str, Any]:

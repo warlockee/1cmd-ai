@@ -614,15 +614,17 @@ def live_hub(tmp_path):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
+    from onecmd.hub.jobs import Broker
     reg = Registry(str(tmp_path / "m.sqlite"))
     store = Store(str(tmp_path / "s.sqlite"))
+    broker = Broker()
     hub = Hub(store, Supervisor((), "claude", store), "claude", owner_id=1,
-              registry=reg, public_url=url)
+              registry=reg, public_url=url, broker=broker)
     conn = FakeConnector()
     hub.bind(conn)
     store.set("hub.chat_id", "1")
     server = uvicorn.Server(uvicorn.Config(
-        create_app(reg, url, on_joined=hub.on_machine_joined),
+        create_app(reg, url, on_joined=hub.on_machine_joined, broker=broker, poll_hold=2.0),
         host="127.0.0.1", port=port, log_level="error"))
     thread = threading.Thread(target=lambda: asyncio.run(server.serve()), daemon=True)
     thread.start()
@@ -1106,3 +1108,148 @@ def test_agent_never_installs_a_build_that_fails_its_trial(tmp_path, monkeypatch
     monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: calls.append(1) or Resp())
     mod._maybe_update("https://hub.example", hashlib.sha256(broken).hexdigest())
     assert calls == []
+
+
+# -- remote commands -------------------------------------------------------------
+
+def _join_machine(url, conn_line, home, hostname=None):
+    home.mkdir()
+    env = {"HOME": str(home), "PATH": os.environ["PATH"], "ONECMD_NO_SERVICE": "1"}
+    r = subprocess.run(["sh", "-c", conn_line], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    proc = subprocess.Popen([sys.executable, str(home / ".1cmd" / "agent.py"), "run"], env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return proc, env
+
+
+async def _drain(hub):
+    import asyncio
+    while hub._tasks:
+        await asyncio.gather(*list(hub._tasks), return_exceptions=True)
+
+
+async def test_run_command_end_to_end(live_hub, tmp_path):
+    import asyncio
+    hub, conn, reg, url = live_hub
+    procs = []
+    try:
+        for n in ("m1", "m2"):
+            await hub.on_message(conn, "1", "1", ".join")
+            line = conn.sent[-1][1].split("<code>")[1].split("</code>")[0]
+            p, env = await asyncio.to_thread(_join_machine, url, line, tmp_path / n)
+            procs.append(p)
+        a, b = [m.name for m in reg.list()]
+        ids = {m.name: m.id for m in reg.list()}
+        assert await asyncio.to_thread(_wait, lambda: all(hub._broker.listening(i) for i in ids.values()), 15)
+
+        n = len(conn.sent)
+        await hub.on_message(conn, "1", "1", f".run {a} echo hello-$((6*7)); echo err >&2; exit 3")
+        await _drain(hub)
+        out = conn.sent[-1][1]
+        assert out.startswith(f"{a} — exit 3 (") and "hello-42" in out and "err" in out
+        assert len(conn.sent) == n + 1                          # one machine: no preamble
+
+        # HTML in output is shown as text, never interpreted by the chat.
+        await hub.on_message(conn, "1", "1", f".run {a} echo '<b>x</b> & y'")
+        await _drain(hub)
+        assert "&lt;b&gt;x&lt;/b&gt; &amp; y" in conn.sent[-1][1]
+
+        # Runs in the home directory of the agent's user, with no terminal attached.
+        await hub.on_message(conn, "1", "1", f".run {a} pwd; cat")
+        await _drain(hub)
+        assert str((tmp_path / "m1").resolve()) in conn.sent[-1][1] or str(tmp_path / "m1") in conn.sent[-1][1]
+
+        # A label reaches both machines; each answers separately.
+        await hub.on_message(conn, "1", "1", f".label {a} grp")
+        await hub.on_message(conn, "1", "1", f".label {b} grp")
+        n = len(conn.sent)
+        await hub.on_message(conn, "1", "1", ".run grp echo from-$HOME")
+        await _drain(hub)
+        new = [t for _, t in conn.sent[n:]]
+        assert new[0].startswith("Running on 2 machine(s)")
+        assert sum("from-" in t and "exit 0" in t for t in new) == 2
+
+        # Time limit: the whole process group is stopped, not just the shell.
+        marker = tmp_path / "still-running"
+        await hub.on_message(conn, "1", "1", f".run -t 1 {a} (sleep 4; touch {marker}) & sleep 30")
+        await _drain(hub)
+        assert "exit 124" in conn.sent[-1][1] and "stopped after 1s" in conn.sent[-1][1]
+        await asyncio.sleep(4.5)
+        assert not marker.exists()
+
+        # Owner turns a machine off: nothing is sent to it.
+        await hub.on_message(conn, "1", "1", f".exec {b} off")
+        n = len(conn.sent)
+        await hub.on_message(conn, "1", "1", ".run all echo ran > ran.txt")
+        await _drain(hub)
+        new = "\n".join(t for _, t in conn.sent[n:])
+        assert f"{b}: commands are off" in new and "Running on 1 machine(s)" in new
+        assert (tmp_path / "m1" / "ran.txt").exists() and not (tmp_path / "m2" / "ran.txt").exists()
+        await hub.on_message(conn, "1", "1", ".machines")
+        assert "(commands off)" in conn.sent[-1][1]
+        await hub.on_message(conn, "1", "1", f".exec {b} on")
+
+        # The machine's own switch wins, whatever the hub says.
+        r = subprocess.run([sys.executable, str(tmp_path / "m2" / ".1cmd" / "agent.py"), "exec", "off"],
+                           env={"HOME": str(tmp_path / "m2"), "PATH": os.environ["PATH"]}, capture_output=True, text=True)
+        assert r.returncode == 0
+        await hub.on_message(conn, "1", "1", f".run {b} echo ran > ran.txt")
+        await _drain(hub)
+        assert "exit 126" in conn.sent[-1][1] and "turned off on this machine" in conn.sent[-1][1]
+        assert not (tmp_path / "m2" / "ran.txt").exists()
+
+        for bad, why in ((".run", "Usage"), (f".run {a}", "Usage"), (".run nosuch echo hi", "No machine or label"),
+                         (f".run -t 9999 {a} echo hi", "-t takes seconds")):
+            await hub.on_message(conn, "1", "1", bad)
+            assert why in conn.sent[-1][1]
+        # Not the owner: nothing happens.
+        n = len(conn.sent)
+        await hub.on_message(conn, "9", "9", f".run {a} touch {tmp_path}/stranger")
+        await _drain(hub)
+        assert len(conn.sent) == n and not (tmp_path / "stranger").exists()
+    finally:
+        for p in procs:
+            p.terminate()
+        for p in procs:
+            p.wait(10)
+
+
+def test_broker_rules():
+    from onecmd.hub.jobs import Broker, MAX_QUEUED, MAX_TIMEOUT
+    clock = Clock()
+    b = Broker(clock)
+    assert not b.listening("m1")
+    assert b.take("m1") is None and b.listening("m1")
+    fut = b.submit("m1", "echo hi", 99999)
+    job = b.take("m1")
+    assert job["cmd"] == "echo hi" and job["timeout"] == MAX_TIMEOUT and b.take("m1") is None
+    assert not b.finish("m2", job["id"], 0, "forged", 1)         # another machine cannot answer for it
+    assert not fut.done()
+    assert b.finish("m1", job["id"], 0, "x" * 50000, 1.5)
+    assert fut.result().exit == 0 and len(fut.result().output) == 16000
+    assert not b.finish("m1", job["id"], 0, "again", 1)          # only once
+    futs = [b.submit("m1", "x") for _ in range(MAX_QUEUED + 1)]
+    assert futs[-1].done() and "too many" in futs[-1].result().error
+    b.abandon(futs[0], "gave up")
+    assert futs[0].result().error == "gave up" and len(b._queues["m1"]) == MAX_QUEUED - 1
+    clock.t += 200
+    assert not b.listening("m1")
+
+
+async def test_api_poll_requires_a_known_approved_machine(live_hub):
+    import asyncio, json
+    hub, conn, reg, url = live_hub
+    get = lambda *a, **k: asyncio.to_thread(_http, *a, **k)
+    hdr = {"Content-Type": "application/json"}
+    assert (await get(url + "/api/poll", method="POST", data=b"{}", headers=hdr))[0] == 401
+    assert (await get(url + "/api/result", method="POST", data=b"{}", headers=hdr))[0] == 401
+    # A machine still waiting for approval can poll but is never handed a job.
+    key = reg.reset_invite()
+    m, secret = reg.join(key, INV)
+    auth = dict(hdr, Authorization=f"Bearer {m.id}.{secret}")
+    fut = hub._broker.submit(m.id, "echo should-not-run")
+    status, body, _ = await get(url + "/api/poll", method="POST", data=b"{}", headers=auth)
+    assert status == 200 and json.loads(body) == {"job": None} and not fut.done()
+    reg.approve(m.name)
+    status, body, _ = await get(url + "/api/poll", method="POST", data=b"{}", headers=auth)
+    assert json.loads(body)["job"]["cmd"] == "echo should-not-run"

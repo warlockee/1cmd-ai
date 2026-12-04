@@ -89,7 +89,8 @@ function card(m,updateCmd){const c=$("article","card"+(m.online?" on":" off"));
   const top=$("div","top");top.append($("span","name",m.name));
   const st=$("span","state");st.append($("span","dot"),document.createTextNode(m.online?"online":"offline · last seen "+ago(m.last_seen_ago)+" ago"));
   top.append(st);c.append(top,$("div","hw",hw(m.inventory||{})));
-  if((m.labels||[]).length){const t=$("div","tags");m.labels.forEach(l=>t.append($("span","tag",l)));c.append(t)}
+  if((m.labels||[]).length||m.exec_ok===false){const t=$("div","tags");(m.labels||[]).forEach(l=>t.append($("span","tag",l)));
+    if(m.exec_ok===false)t.append($("span","tag","commands off"));c.append(t)}
   const u=m.metrics;
   if(!u){const n=$("div","note");n.append(document.createTextNode("No live usage yet. Update its agent once: "),$("code",null,updateCmd));c.append(n);return c}
   const dp=pct(u.disk_used_gb,u.disk_total_gb),mp=pct(u.mem_used_mb,u.mem_total_mb);

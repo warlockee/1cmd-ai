@@ -59,8 +59,10 @@ async def _run(cfg: HubConfig, claude: str) -> None:
     sup = Supervisor(cfg.sessions + extra, claude, store)
     from onecmd.hub.machines import Registry
     registry = Registry(str(cfg.state_dir / "machines.sqlite"))
+    from onecmd.hub.jobs import Broker
+    broker = Broker() if cfg.public_url else None
     hub = Hub(store, sup, claude, owner_id=cfg.owner_id, pair_code=cfg.pair_code,
-              registry=registry, public_url=cfg.public_url)
+              registry=registry, public_url=cfg.public_url, broker=broker)
     # Keep messages sent during a hub restart: an approval must not vanish.
     tg = TelegramConnector(token=cfg.token, drop_pending=False)
     hub.bind(tg)
@@ -71,7 +73,7 @@ async def _run(cfg: HubConfig, claude: str) -> None:
         import uvicorn
         from onecmd.hub.web import create_app
         host, _, port = cfg.listen.rpartition(":")
-        app = create_app(registry, cfg.public_url, on_joined=hub.on_machine_joined)
+        app = create_app(registry, cfg.public_url, on_joined=hub.on_machine_joined, broker=broker)
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=int(port),
                                                log_level="warning", access_log=False))
         tasks.add(asyncio.create_task(server.serve()))

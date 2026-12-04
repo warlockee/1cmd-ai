@@ -5,6 +5,10 @@
   agent.py run [--once]              report to the hub (heartbeat + inventory)
   agent.py inventory                 print what would be reported
   agent.py metrics                   print current usage as reported
+  agent.py exec off|on               refuse / accept commands sent from the hub
+
+The hub owner can run shell commands on this machine as the user the agent
+runs as.  `agent.py exec off` turns that off locally (file ~/.1cmd/no-exec).
 
 While running, the agent replaces itself with the hub's current agent.py when
 the hub announces a different one (checked by SHA-256 before it is installed).
@@ -19,14 +23,21 @@ import os
 import platform
 import shutil
 import socket
+import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.3"
+VERSION = "0.4"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
+NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
+MAX_OUTPUT = 16000
+MAX_PARALLEL = 4
+_jobs_running = 0
+_jobs_lock = threading.Lock()
 INVENTORY_EVERY = 3600      # resend inventory at least this often (seconds)
 
 
@@ -252,6 +263,79 @@ def _save(state):
     os.replace(tmp, STATE)
 
 
+def run_command(cmd, timeout):
+    """Run *cmd* with the shell.  Returns (exit code, combined output tail, seconds)."""
+    if os.path.exists(NO_EXEC):
+        return 126, "remote commands are turned off on this machine (agent.py exec on)", 0.0
+    start = time.time()
+    env = dict(os.environ)
+    env["PATH"] = env.get("PATH", "") + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    try:
+        proc = subprocess.Popen(["/bin/sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, cwd=os.path.expanduser("~"), env=env,
+                                start_new_session=True)
+    except OSError as e:
+        return 127, "cannot start: %s" % e, 0.0
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        code, note = proc.returncode, ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)       # the whole group, not just the shell
+        except OSError:
+            proc.kill()
+        out, _ = proc.communicate()
+        code, note = 124, "\n[stopped after %ds]" % timeout
+    text = out.decode("utf-8", "replace")
+    if len(text) > MAX_OUTPUT:
+        text = "[... earlier output cut ...]\n" + text[-MAX_OUTPUT:]
+    return code, text + note, round(time.time() - start, 2)
+
+
+def _do_job(st, auth, job):
+    global _jobs_running
+    try:
+        code, out, secs = run_command(str(job.get("cmd", "")), int(job.get("timeout", 60)))
+        for _ in range(3):
+            try:
+                _post(st["hub"] + "/api/result", {"id": job.get("id"), "exit": code,
+                                                  "output": out, "seconds": secs}, auth=auth)
+                break
+            except (urllib.error.URLError, OSError, ValueError):
+                time.sleep(3)
+    finally:
+        with _jobs_lock:
+            _jobs_running -= 1
+
+
+def _job_loop(st, auth):
+    """Hold a long poll open to the hub and run what it hands back."""
+    global _jobs_running
+    backoff = 2
+    while True:
+        try:
+            with _jobs_lock:
+                busy = _jobs_running >= MAX_PARALLEL
+            if busy:
+                time.sleep(1)
+                continue
+            resp = _post(st["hub"] + "/api/poll", {}, auth=auth, timeout=50)
+            backoff = 2
+            job = resp.get("job")
+            if job:
+                with _jobs_lock:
+                    _jobs_running += 1
+                threading.Thread(target=_do_job, args=(st, auth, job), daemon=True).start()
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                return
+            time.sleep(60 if e.code == 404 else backoff)
+            backoff = min(backoff * 2, 60)
+        except Exception:
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+
 def cmd_join(hub, token):
     hub = hub.rstrip("/")
     try:
@@ -284,6 +368,8 @@ def cmd_run(once=False):
     auth = "%s.%s" % (st["id"], st["secret"])
     interval, backoff = 30, 5
     last_inv, last_inv_at = None, 0.0
+    if not once:
+        threading.Thread(target=_job_loop, args=(st, auth), daemon=True).start()
     while True:
         usage = metrics()
         usage["agent_sha"] = _self_sha()[:12]
@@ -298,7 +384,7 @@ def cmd_run(once=False):
             interval = max(5, min(int(resp.get("interval", 30)), 600))
             backoff = 5
             wait = interval
-            if not once:
+            if not once and _jobs_running == 0:      # never swap the agent under a running command
                 _maybe_update(st["hub"], resp.get("agent_sha256"))
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
@@ -321,6 +407,14 @@ def main(argv):
         return cmd_run(once="--once" in argv[2:])
     if len(argv) == 2 and argv[1] == "inventory":
         print(json.dumps(inventory(), indent=2))
+        return 0
+    if len(argv) == 3 and argv[1] == "exec" and argv[2] in ("on", "off"):
+        if argv[2] == "off":
+            os.makedirs(os.path.dirname(NO_EXEC), mode=0o700, exist_ok=True)
+            open(NO_EXEC, "w").close()
+        elif os.path.exists(NO_EXEC):
+            os.remove(NO_EXEC)
+        print("remote commands: %s" % argv[2])
         return 0
     if len(argv) == 2 and argv[1] == "metrics":
         _cpu_percent()

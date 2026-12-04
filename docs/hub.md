@@ -87,8 +87,21 @@ Agents report usage with each check-in and replace themselves when the hub
 has a newer `agent.py` (verified by SHA-256). A machine that joined before
 this existed needs one manual update: `curl -fsSL https://<hub>/update.sh | sh`.
 
-At this stage the agent reports inventory and liveness. Running commands,
-deploying and `ssh` through the hub come with the next phase.
+### Running commands
+
+`.run <machine|label|all> <command>` runs a shell command on one machine, on
+every machine with a label, or on all of them, and replies with each machine's
+exit code and output (the last 16,000 characters). The command runs as the user
+the agent runs as, in that user's home directory, with no terminal; the limit
+is 60 seconds unless you give `-t <seconds>` (up to 600), after which the whole
+process group is stopped.
+
+Machines accept commands by default. `.exec <machine> off` stops the hub from
+sending any to that machine. Independently, `python3 ~/.1cmd/agent.py exec off`
+on a machine makes its agent refuse them whatever the hub says.
+
+Whoever controls the hub (its host, and the Telegram account that owns the
+bot) can run commands on every machine. Protect both accordingly.
 
 For `.join` to work the hub needs an address machines can reach, with TLS:
 
@@ -114,6 +127,8 @@ machine secret travel over this address.
 | `.approve <machine>` / `.deny <machine>` | Answer a join request (same as the buttons) |
 | `.dash` / `.dash signout` | Sign-in link for the web dashboard; end all browser sessions |
 | `.machines` | Machines in this hub, online state, hardware |
+| `.run [-t secs] <machine\|label\|all> <command>` | Run a shell command and get the output |
+| `.exec <machine> on\|off` | Allow or forbid commands on a machine (default on) |
 | `.rename <machine> <new name>` | Rename a machine |
 | `.label <machine> <label>...` / `.unlabel ...` | Group machines (e.g. `company`, `home`); `.machines <label>` and the dashboard filter by label |
 | `.forget <machine>` | Remove a machine |

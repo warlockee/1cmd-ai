@@ -15,6 +15,8 @@ Commands (owner only):
   .approve <machine> / .deny <machine>
   .dash [signout]    link to the resource dashboard in a browser
   .machines          machines that have joined
+  .run [-t secs] <machine|label|all> <command>   run a shell command there
+  .exec <machine> on|off        allow / forbid commands on a machine (default on)
   .rename <machine> <new name>
   .label <machine> <label>...   /  .unlabel <machine> <label>...
   .forget <machine>  remove a machine
@@ -35,6 +37,8 @@ from typing import Any
 from onecmd.auth.owner import OWNER_KEY, check_owner
 from onecmd.hub import claude_cli, config as config_mod, login as login_mod, tmuxctl
 from onecmd.hub.config import ConfigError, SessionSpec
+from onecmd.hub import jobs as jobs_mod
+from onecmd.hub.jobs import Broker
 from onecmd.hub.login import LoginError, LoginRelay
 from onecmd.hub.machines import (DASH_TOKEN_TTL, TOKEN_TTL, Machine, Registry, summarize,
                                  summarize_usage)
@@ -60,6 +64,8 @@ HELP = (
     ".invite — reusable join line (each machine then needs your OK)\n"
     ".dash — open the resource dashboard in a browser\n"
     ".machines — machines in this hub\n"
+    ".run <machine|label|all> <command> — run a shell command (add -t 300 for a longer limit)\n"
+    ".exec <machine> on|off — allow or forbid commands on a machine\n"
     ".rename <machine> <new name> — rename a machine\n"
     ".label <machine> <label>... — tag a machine (e.g. company); .unlabel removes\n"
     ".machines <label> — only machines with that label\n"
@@ -123,7 +129,7 @@ class Hub:
     def __init__(self, store: Any, supervisor: Supervisor, claude_bin: str,
                  owner_id: int | None = None, relay: LoginRelay | None = None,
                  pair_code: str | None = None, registry: Registry | None = None,
-                 public_url: str | None = None) -> None:
+                 public_url: str | None = None, broker: Broker | None = None) -> None:
         self._store = store
         self._sup = supervisor
         self._claude = claude_bin
@@ -132,6 +138,8 @@ class Hub:
         self._pair_code = pair_code
         self._registry = registry
         self._public_url = public_url
+        self._broker = broker
+        self._tasks: set[asyncio.Task] = set()      # commands in flight
         self._connector: Any = None
         self._was_online: dict[str, bool] = {}
         try:
@@ -228,6 +236,23 @@ class Hub:
                                 "do not forward it. .dash signout ends every session.")
         elif cmd == ".machines":
             await self._say(connector, chat_id, html.escape(self._format_machines(rest.strip().lower())))
+        elif cmd == ".run":
+            await self._run_cmd(connector, chat_id, rest)
+        elif cmd == ".exec":
+            name, _, flag = rest.partition(" ")
+            flag = flag.strip().lower()
+            if self._registry is None or not name or flag not in ("on", "off"):
+                await self._say(connector, chat_id, "Usage: .exec <machine> on|off")
+            elif not self._registry.set_exec(name, flag == "on"):
+                await self._say(connector, chat_id, f"No machine named {name!r}. See .machines")
+            else:
+                if flag == "off" and self._broker is not None:
+                    for m in self._registry.list():
+                        if m.name == name:
+                            with self._broker._lock:
+                                self._broker._queues.pop(m.id, None)
+                await self._say(connector, chat_id, f"{name}: commands from the hub are now {flag}."
+                                + ("" if flag == "on" else " Anything queued for it is dropped."))
         elif cmd in (".label", ".unlabel"):
             parts = rest.split()
             if self._registry is None or len(parts) < 2:
@@ -354,6 +379,85 @@ class Hub:
         if action in ("ok", "no"):
             await self._say(connector, chat_id, self._decide(action == "ok", name))
 
+    def _targets(self, target: str) -> list[Machine]:
+        """A machine name wins over a label of the same name; 'all' is every machine."""
+        machines = self._registry.list() if self._registry else []
+        target = target.lower()
+        exact = [m for m in machines if m.name == target]
+        if exact:
+            return exact
+        if target == "all":
+            return machines
+        return [m for m in machines if target in m.labels]
+
+    async def _run_cmd(self, connector: Any, chat_id: str, rest: str) -> None:
+        usage = "Usage: .run [-t seconds] <machine|label|all> <command>"
+        timeout = jobs_mod.DEFAULT_TIMEOUT
+        parts = rest.split(None, 2)
+        if len(parts) == 3 and parts[0] == "-t":
+            if not parts[1].isdigit() or not 1 <= int(parts[1]) <= jobs_mod.MAX_TIMEOUT:
+                await self._say(connector, chat_id, f"-t takes seconds, 1 to {jobs_mod.MAX_TIMEOUT}.")
+                return
+            timeout, rest = int(parts[1]), parts[2]
+        target, _, command = rest.partition(" ")
+        command = command.strip()
+        if self._registry is None or self._broker is None:
+            await self._say(connector, chat_id, "Remote commands need public_url set on this hub.")
+            return
+        if not target or not command:
+            await self._say(connector, chat_id, usage)
+            return
+        if len(command) > jobs_mod.MAX_CMD:
+            await self._say(connector, chat_id, "That command is too long; put it in a script on the machine.")
+            return
+        machines = self._targets(target)
+        if not machines:
+            await self._say(connector, chat_id, f"No machine or label named {target!r}. See .machines")
+            return
+        now = self._registry._clock()
+        skipped, go = [], []
+        for m in machines:
+            if not m.exec_ok:
+                skipped.append(f"{m.name}: commands are off (.exec {m.name} on)")
+            elif not m.online(now):
+                skipped.append(f"{m.name}: offline")
+            elif not self._broker.listening(m.id):
+                skipped.append(f"{m.name}: its agent is not accepting commands yet "
+                               "(still updating, or the hub just restarted; try again in a minute)")
+            else:
+                go.append(m)
+        if len(machines) > 1 or skipped:
+            head = f"Running on {len(go)} machine(s)" + (": " + ", ".join(m.name for m in go) if go else "")
+            await self._say(connector, chat_id, html.escape("\n".join([head] + skipped)))
+        if not go:
+            return
+        log.info("run on %d machine(s), %d chars", len(go), len(command))
+        task = asyncio.create_task(self._run_and_report(connector, chat_id, go, command, timeout))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _run_and_report(self, connector: Any, chat_id: str, machines: list[Machine],
+                              command: str, timeout: int) -> None:
+        async def one(m: Machine) -> None:
+            fut = self._broker.submit(m.id, command, timeout)
+            try:
+                res = await asyncio.wait_for(asyncio.wrap_future(fut), timeout + 20)
+            except asyncio.TimeoutError:
+                self._broker.abandon(fut, "")
+                res = jobs_mod.Result(None, "", 0.0, f"no answer within {timeout + 20}s; "
+                                      "the command may still be running there")
+            if res.exit is None:
+                text = f"{m.name} — {res.error}"
+                await self._say(connector, chat_id, html.escape(text))
+                return
+            body = res.output.rstrip("\n")
+            if len(body) > 3400:                      # one Telegram message per machine
+                body = "[... earlier output cut ...]\n" + body[-3400:]
+            head = f"{m.name} — exit {res.exit} ({res.seconds:g}s)"
+            await self._say(connector, chat_id, html.escape(head)
+                            + (f"\n<pre>{html.escape(body)}</pre>" if body else "\n(no output)"))
+        await asyncio.gather(*(one(m) for m in machines), return_exceptions=True)
+
     def bind(self, connector: Any) -> None:
         self._connector = connector
 
@@ -375,6 +479,8 @@ class Hub:
             if m.online(now) and (m.metrics or {}).get("agent_sha") != self._agent_sha:
                 state += " · old agent" + ("" if m.metrics else f" (run once on it: curl -fsSL {self._public_url}/update.sh | sh)")
             tags = f"  [{', '.join(m.labels)}]" if m.labels else ""
+            if not m.exec_ok:
+                tags += "  (commands off)"
             lines.append(f"{m.name}{tags} — {state}\n  {summarize(m.inventory)}"
                          + (f"\n  now: {usage}" if usage else ""))
         return "\n".join(lines) + tail
