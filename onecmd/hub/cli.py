@@ -6,15 +6,13 @@
                                   one its agent runs as
   1cmd ls [label] [--json]        the pool right now: free GPUs and their memory,
                                   CPU, free memory and disk, labels
-  1cmd pick [filters] [--json]    name a machine (and GPUs) that fits
-  1cmd run [filters] -- <command> pick one, then run the command there with
-                                  CUDA_VISIBLE_DEVICES set to the GPUs picked
-  1cmd mcp                        the same pool as MCP tools on stdio, for any agent
+  1cmd run --on <machine> [--gpu 0,1] -- <command>
+                                  run the command on that machine; --gpu sets
+                                  CUDA_VISIBLE_DEVICES to the GPUs you name
+  1cmd mcp                        the same as MCP tools on stdio, for any agent
 
-filters: --gpus N  --vram GB (free, per GPU)  --model h100  --mem GB  --disk GB
-         --label L  --on <machine>
-Usage is as of each machine's last check-in (every 30 s). A pick holds its GPUs
-for two minutes so jobs started close together land on different ones.
+Usage is as of each machine's last check-in (every 30 s). Nothing is scheduled
+for you: you say which machine and which GPUs.
 
 connect speaks to 127.0.0.1 only; it carries no credentials. ssh still
 authenticates with your own keys against the machine's sshd.
@@ -76,28 +74,27 @@ def _machines():
     return reg.list() if reg else []
 
 
-def _filters(argv: list[str]):
-    import argparse
-    ap = argparse.ArgumentParser(prog="1cmd", add_help=False)
-    ap.add_argument("--gpus", type=int, default=0)
-    ap.add_argument("--vram", type=float, default=0)
-    ap.add_argument("--mem", type=float, default=0)
-    ap.add_argument("--disk", type=float, default=0)
-    ap.add_argument("--label", default="")
-    ap.add_argument("--model", default="")
-    ap.add_argument("--on", default="")
-    ap.add_argument("--json", action="store_true")
-    return ap.parse_args(argv)
+def parse_gpus(text: str) -> list[int] | None:
+    """'0,1' -> [0, 1]; None if it is not a list of GPU indices."""
+    try:
+        idx = [int(x) for x in str(text).replace(" ", "").split(",") if x != ""]
+    except ValueError:
+        return None
+    return idx if idx and all(0 <= i < 64 for i in idx) and len(set(idx)) == len(idx) else None
 
 
-def choose(reg, *, gpus=0, vram=0, mem=0, disk=0, label="", model="", on="", hold=True):
-    """Pick from the pool and hold the GPUs.  Returns (machine, gpu indices) or a reason."""
+def find(reg, name: str):
+    """The pool entry for one machine, or the reason it cannot be used."""
     from onecmd.hub import pool
-    got = pool.pick(pool.snapshot(reg), gpus=gpus, vram_gb=vram, mem_gb=mem, disk_gb=disk,
-                    label=label, model=model, name=on[2:] if on.startswith("m-") else on)
-    if not isinstance(got, str) and hold and got[1]:
-        reg.claim_gpus(got[0]["id"], got[1])
-    return got
+    name = name[2:] if name.startswith("m-") else name
+    m = next((m for m in pool.snapshot(reg) if m["name"] == name), None)
+    if m is None:
+        return f"no machine named {name!r} (see: 1cmd ls)"
+    if not m["online"]:
+        return f"{name} is offline"
+    if not m["access"]:
+        return f"commands are switched off for {name}"
+    return m
 
 
 def remote_command(command: str, gpu_idx: list[int]) -> str:
@@ -109,6 +106,7 @@ def ssh_dest(m: dict) -> str:
 
 
 def _pool_cmd(argv: list[str]) -> int:
+    import argparse
     import json
     import shlex
     from onecmd.hub import pool
@@ -125,27 +123,27 @@ def _pool_cmd(argv: list[str]) -> int:
             m.pop("id", None)
         print(json.dumps(snap, ensure_ascii=False, indent=1) if as_json else pool.table(snap))
         return 0
+    usage = "usage: 1cmd run --on <machine> [--gpu 0,1] -- <command>\n"
     command: list[str] = []
     if "--" in rest:
         i = rest.index("--")
         rest, command = rest[:i], rest[i + 1:]
+    ap = argparse.ArgumentParser(prog="1cmd run", add_help=False)
+    ap.add_argument("--on", default="")
+    ap.add_argument("--gpu", default="")
     try:
-        a = _filters(rest)
+        a = ap.parse_args(rest)
     except SystemExit:
+        sys.stderr.write(usage)
         return 2
-    if cmd == "run" and not command:
-        sys.stderr.write("usage: 1cmd run [filters] -- <command>\n")
+    idx = parse_gpus(a.gpu) if a.gpu else []
+    if not a.on or not command or idx is None:
+        sys.stderr.write(usage)
         return 2
-    got = choose(reg, gpus=a.gpus, vram=a.vram, mem=a.mem, disk=a.disk, label=a.label, model=a.model, on=a.on)
-    if isinstance(got, str):
-        sys.stderr.write(f"1cmd: {got}\n")
+    m = find(reg, a.on)
+    if isinstance(m, str):
+        sys.stderr.write(f"1cmd: {m}\n")
         return 3
-    m, idx = got
-    if cmd == "pick":
-        print(json.dumps({"machine": m["name"], "gpus": idx, "ssh": f"1cmd ssh {m['name']}"}) if a.json
-              else m["name"] + (" " + ",".join(map(str, idx)) if idx else ""))
-        return 0
-    sys.stderr.write(f"1cmd: running on {m['name']}" + (f", GPU {','.join(map(str, idx))}" if idx else "") + "\n")
     text = command[0] if len(command) == 1 else shlex.join(command)
     os.execvp("ssh", ["ssh", ssh_dest(m), remote_command(text, idx)])
     return 0
@@ -168,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         # Host m-* in ~/.ssh/config supplies the ProxyCommand and the fleet key.
         dest = f"{user}@m-{name}" if user else f"m-{name}"
         os.execvp("ssh", ["ssh", dest, *rest])
-    if argv and argv[0] in ("ls", "pick", "run"):
+    if argv and argv[0] in ("ls", "run"):
         return _pool_cmd(argv)
     if argv and argv[0] == "mcp":
         from onecmd.hub import mcp

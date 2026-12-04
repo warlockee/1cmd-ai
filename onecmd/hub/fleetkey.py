@@ -81,15 +81,11 @@ See what is free (usage is at most about 30 seconds old):
     1cmd ls                 # free GPUs and their memory, CPU, memory, disk, labels
     1cmd ls --json          # the same, for parsing; `1cmd ls <label>` filters
 
-Run where it fits, without choosing a machine yourself:
+Run on the machine and GPUs you (or the owner) choose. Nothing is scheduled
+automatically, so look at `1cmd ls` first and do not take GPUs that are busy:
 
-    1cmd run --gpus 2 -- python train.py       # CUDA_VISIBLE_DEVICES is set for you
-    1cmd run --gpus 1 --vram 40 --label llm-train -- ./eval.sh
-    1cmd pick --gpus 4 --model h100            # only name a machine that fits
-
-Filters: --gpus N, --vram GB (free, per GPU), --model, --mem GB, --disk GB,
---label, --on <machine>. A pick holds its GPUs for two minutes, so jobs you
-start one after another land on different GPUs.
+    1cmd run --on <machine> --gpu 0,1 -- python train.py   # sets CUDA_VISIBLE_DEVICES
+    1cmd run --on <machine> -- df -h
 
 Work on one machine directly:
 
@@ -98,7 +94,7 @@ Work on one machine directly:
     scp file <user>@m-<machine>:path   # files; rsync works the same way
 
 Start anything long detached (tmux or nohup) and check back on it. The same
-pool is available as MCP tools (pool_list, pool_pick, pool_run) via `1cmd mcp`.
+pool is available as MCP tools (pool_list, pool_run) via `1cmd mcp`.
 
 Some machines belong to other organisations (for example a company lab).
 Read before you change anything there, prefer non-destructive commands, and

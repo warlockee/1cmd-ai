@@ -1,10 +1,9 @@
-"""The fleet as one pool of compute: what is free right now, and where to run.
+"""The fleet as one pool of compute: what is free right now.
 
-snapshot() is the single description of the pool used by `1cmd ls`,
-`1cmd pick`, `1cmd run` and the MCP tools.  Usage comes from each agent's
-last check-in (every 30 s), so "free" means free as of that check-in; picks
-are also held for two minutes (Registry.claim_gpus) so that jobs started
-close together land on different GPUs.
+snapshot() is the single description of the pool used by `1cmd ls` and the
+MCP tools.  Usage comes from each agent's last check-in (every 30 s).  There
+is no scheduler here on purpose: whoever uses the pool says which machine and
+which GPUs.
 """
 from __future__ import annotations
 
@@ -18,13 +17,12 @@ def _gb(mb: Any) -> float | None:
 
 
 def snapshot(reg: Registry) -> list[dict[str, Any]]:
-    now, claims = reg._clock(), reg.claimed_gpus()
+    now = reg._clock()
     out = []
     for m in reg.list():
         inv, mt = m.inventory or {}, m.metrics or {}
         online = m.online(now)
         models = [g.get("name", "") for g in inv.get("gpus") or [] if isinstance(g, dict)]
-        held = claims.get(m.id, set())
         gpus = []
         for i, g in enumerate(x for x in (mt.get("gpus") or []) if isinstance(x, dict)):
             idx = g.get("index", i)
@@ -32,8 +30,7 @@ def snapshot(reg: Registry) -> list[dict[str, Any]]:
             gpus.append({
                 "index": idx,
                 "model": gpu_short(models[i]) if i < len(models) and models[i] else "gpu",
-                "free": online and not gpu_busy(g) and idx not in held,
-                "held": idx in held,
+                "free": online and not gpu_busy(g),
                 "util_pct": g.get("util"),
                 "vram_free_gb": _gb(total - used) if isinstance(total, (int, float)) else None,
                 "vram_total_gb": _gb(total),
@@ -52,54 +49,6 @@ def snapshot(reg: Registry) -> list[dict[str, Any]]:
             "gpus_total": len(gpus), "gpus_free": sum(g["free"] for g in gpus), "gpus": gpus,
         })
     return out
-
-
-def pick(snap: list[dict[str, Any]], *, gpus: int = 0, vram_gb: float = 0, mem_gb: float = 0,
-         disk_gb: float = 0, label: str = "", model: str = "", name: str = ""
-         ) -> tuple[dict[str, Any], list[int]] | str:
-    """Choose a machine (and GPU indices) that meets the request, or say why none does.
-
-    Among machines that fit, take the one with the fewest free GPUs left over
-    (keeps big machines whole for big jobs), then the least busy CPU.  A job
-    that asks for no GPU prefers machines that have none.
-    """
-    label, model = label.lower(), model.lower()
-    fits, reasons = [], {"offline": 0, "access off": 0, "label": 0, "gpus": 0, "memory": 0, "disk": 0}
-    for m in snap:
-        if name and m["name"] != name:
-            continue
-        if label and label not in m["labels"]:
-            reasons["label"] += 1
-            continue
-        if not m["online"]:
-            reasons["offline"] += 1
-            continue
-        if not m["access"]:
-            reasons["access off"] += 1
-            continue
-        free = [g for g in m["gpus"] if g["free"] and (not model or model in g["model"])
-                and (not vram_gb or (g["vram_free_gb"] or 0) >= vram_gb)]
-        if len(free) < gpus:
-            reasons["gpus"] += 1
-            continue
-        if mem_gb and (m["mem_free_gb"] or 0) < mem_gb:
-            reasons["memory"] += 1
-            continue
-        if disk_gb and (m["disk_free_gb"] or 0) < disk_gb:
-            reasons["disk"] += 1
-            continue
-        # A job that needs no GPU goes to a machine without GPUs when one fits.
-        fits.append((len(free) - gpus if gpus else m["gpus_total"], m["cpu_pct"] or 0, m["name"], m, free))
-    if not fits:
-        if name and not any(m["name"] == name for m in snap):
-            return f"no machine named {name!r}"
-        why = ", ".join(f"{n} {k}" for k, n in reasons.items() if n) or "the pool is empty"
-        return ("nothing in the pool fits right now (" + why.replace(" gpus", " without enough free GPUs")
-                .replace(" memory", " short of memory").replace(" disk", " short of disk")
-                .replace(" label", " without that label") + ")")
-    fits.sort(key=lambda f: f[:3])
-    _, _, _, m, free = fits[0]
-    return m, [g["index"] for g in free[:gpus]]
 
 
 def table(snap: list[dict[str, Any]]) -> str:

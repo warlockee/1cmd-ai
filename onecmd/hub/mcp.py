@@ -12,49 +12,34 @@ import sys
 from typing import Any
 
 MAX_OUTPUT = 30_000
-FILTERS = {
-    "gpus": {"type": "integer", "minimum": 0, "description": "How many free GPUs are needed (0 = none)."},
-    "min_vram_gb": {"type": "number", "description": "Free memory needed on each of those GPUs, in GB."},
-    "gpu_model": {"type": "string", "description": "Part of a GPU model name, e.g. h100, a100, 4090."},
-    "min_mem_gb": {"type": "number", "description": "Free system memory needed, in GB."},
-    "min_disk_gb": {"type": "number", "description": "Free disk needed, in GB."},
-    "label": {"type": "string", "description": "Only machines carrying this label (e.g. a project name)."},
-    "machine": {"type": "string", "description": "Use exactly this machine instead of choosing one."},
-}
+LABEL = {"type": "string", "description": "Only machines carrying this label (e.g. a project name)."}
 TOOLS = [
     {"name": "pool_list",
      "description": "List every machine in the compute pool with what is free right now: GPUs "
-                    "(model, free or busy, free memory), CPU load, free memory and disk, labels. "
-                    "Usage is as of each machine's last check-in, at most about 30 seconds old.",
-     "inputSchema": {"type": "object", "properties": {"label": FILTERS["label"]}}},
-    {"name": "pool_pick",
-     "description": "Choose a machine (and GPU indices) that meets the requirements, and hold those "
-                    "GPUs for two minutes so another pick does not take them. Does not run anything.",
-     "inputSchema": {"type": "object", "properties": FILTERS}},
+                    "(index, model, free or busy, free memory), CPU load, free memory and disk, "
+                    "labels. Usage is as of each machine's last check-in, at most about 30 seconds "
+                    "old. Nothing is scheduled automatically: choose a machine and GPUs from this "
+                    "list (or use the ones the user named) and pass them to pool_run.",
+     "inputSchema": {"type": "object", "properties": {"label": LABEL}}},
     {"name": "pool_run",
-     "description": "Run a shell command on a machine in the pool and return its output. Give "
-                    "`machine`, or requirements and one is chosen; picked GPUs are passed as "
-                    "CUDA_VISIBLE_DEVICES. The command runs as that machine's agent user and must "
-                    "finish within timeout_s: start long jobs detached (nohup, tmux) and poll them.",
-     "inputSchema": {"type": "object", "required": ["command"],
-                     "properties": dict(FILTERS, command={"type": "string"},
-                                        timeout_s={"type": "integer", "minimum": 1, "maximum": 600,
-                                                   "description": "Default 120."})}},
+     "description": "Run a shell command on the named machine and return its output. `gpus` lists "
+                    "the GPU indices to use; they are passed as CUDA_VISIBLE_DEVICES. The command "
+                    "runs as that machine's agent user and must finish within timeout_s: start "
+                    "long jobs detached (nohup, tmux) and poll them.",
+     "inputSchema": {"type": "object", "required": ["machine", "command"],
+                     "properties": {"machine": {"type": "string", "description": "A machine name from pool_list."},
+                                    "command": {"type": "string"},
+                                    "gpus": {"type": "array", "items": {"type": "integer", "minimum": 0},
+                                             "description": "GPU indices on that machine, e.g. [0, 1]."},
+                                    "timeout_s": {"type": "integer", "minimum": 1, "maximum": 600,
+                                                  "description": "Default 120."}}}},
 ]
-
-
-def _choose(reg, a: dict[str, Any]):
-    from onecmd.hub.cli import choose
-    return choose(reg, gpus=int(a.get("gpus") or 0), vram=float(a.get("min_vram_gb") or 0),
-                  mem=float(a.get("min_mem_gb") or 0), disk=float(a.get("min_disk_gb") or 0),
-                  label=str(a.get("label") or ""), model=str(a.get("gpu_model") or ""),
-                  on=str(a.get("machine") or ""))
 
 
 def call(name: str, a: dict[str, Any], reg=None, run=subprocess.run) -> tuple[str, bool]:
     """Run one tool.  Returns (text, is_error)."""
     from onecmd.hub import pool
-    from onecmd.hub.cli import _registry, remote_command, ssh_dest
+    from onecmd.hub.cli import _registry, find, parse_gpus, remote_command, ssh_dest
     reg = reg or _registry()
     if reg is None:
         return "No machines have joined this hub yet.", True
@@ -64,16 +49,17 @@ def call(name: str, a: dict[str, Any], reg=None, run=subprocess.run) -> tuple[st
         for m in snap:
             m.pop("id", None)
         return json.dumps(snap, ensure_ascii=False), False
-    if name not in ("pool_pick", "pool_run"):
+    if name != "pool_run":
         return f"Unknown tool {name!r}.", True
-    if name == "pool_run" and not str(a.get("command") or "").strip():
-        return "command is required.", True
-    got = _choose(reg, a)
-    if isinstance(got, str):
-        return got[0].upper() + got[1:] + ".", True
-    m, idx = got
-    if name == "pool_pick":
-        return json.dumps({"machine": m["name"], "gpus": idx}), False
+    if not str(a.get("command") or "").strip() or not str(a.get("machine") or "").strip():
+        return "machine and command are required.", True
+    raw = a.get("gpus") or []
+    idx = parse_gpus(",".join(map(str, raw))) if raw else []
+    if idx is None or not isinstance(raw, list):
+        return "gpus must be a list of GPU indices, e.g. [0, 1].", True
+    m = find(reg, str(a["machine"]))
+    if isinstance(m, str):
+        return m[0].upper() + m[1:] + ".", True
     timeout = max(1, min(600, int(a.get("timeout_s") or 120)))
     argv = ["ssh", "-o", "BatchMode=yes", ssh_dest(m), remote_command(str(a["command"]), idx)]
     try:
@@ -98,7 +84,7 @@ def handle(msg: dict[str, Any], reg=None) -> dict[str, Any] | None:
                    "capabilities": {"tools": {}},
                    "serverInfo": {"name": "1cmd", "version": "1"},
                    "instructions": "The user's machines as one compute pool. pool_list shows what is "
-                                   "free; pool_run runs a command on a machine that fits."})
+                                   "free; pool_run runs a command on the machine you name."})
     if method == "ping":
         return ok({})
     if method == "tools/list":
