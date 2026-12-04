@@ -27,8 +27,9 @@ systemd) and prints a 6-digit pairing code.
 1. Send that code to your bot. You are now its owner; until then the bot
    answers nobody.
 2. `.add face ~/apps/face` — starts a Claude session in that folder (created if
-   it is under your home). Claude asks once whether you trust a new folder; the
-   bot relays the question and you answer `.keys face y`.
+   it is under your home). Because you named the folder, the hub answers Claude's "trust this folder?"
+   question itself, and puts a `CLAUDE.md` there explaining `1cmd ls` / `1cmd ssh`
+   so the session knows how to reach the machines.
 3. Open the Claude app: `face` is under Code.
 
 Re-running the installer upgrades the code and keeps the configuration.
@@ -116,9 +117,10 @@ plain `ssh`:
         ProxyCommand 1cmd connect %n
         # the part after m- is the machine name, e.g. ssh m-hgx-a800-22
 
-The tunnel carries only bytes; the machine's own sshd still authenticates, so
-the hub needs an SSH key the machine accepts. Install one in a line:
-`.run <machine> "mkdir -p ~/.ssh && echo '<hub pubkey>' >> ~/.ssh/authorized_keys"`.
+The tunnel carries only bytes; the machine's own sshd still authenticates. The
+hub creates its own key (`~/.ssh/id_1cmd_fleet`) and `Host m-*` ssh config on
+first start, and installs that key on every machine automatically when it joins
+or is approved, and again whenever `.exec <machine> on` is sent.
 A machine with commands turned off (`.exec <machine> off`) also refuses tunnels.
 
 The proxy listens on 127.0.0.1 only; a connection to it is already on the hub

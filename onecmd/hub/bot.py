@@ -129,7 +129,8 @@ class Hub:
     def __init__(self, store: Any, supervisor: Supervisor, claude_bin: str,
                  owner_id: int | None = None, relay: LoginRelay | None = None,
                  pair_code: str | None = None, registry: Registry | None = None,
-                 public_url: str | None = None, broker: Broker | None = None) -> None:
+                 public_url: str | None = None, broker: Broker | None = None,
+                 fleet_pubkey: str | None = None) -> None:
         self._store = store
         self._sup = supervisor
         self._claude = claude_bin
@@ -139,6 +140,7 @@ class Hub:
         self._registry = registry
         self._public_url = public_url
         self._broker = broker
+        self._fleet_pubkey = fleet_pubkey
         self._tasks: set[asyncio.Task] = set()      # commands in flight
         self._connector: Any = None
         self._was_online: dict[str, bool] = {}
@@ -246,6 +248,8 @@ class Hub:
             elif not self._registry.set_exec(name, flag == "on"):
                 await self._say(connector, chat_id, f"No machine named {name!r}. See .machines")
             else:
+                if flag == "on":
+                    self.install_fleet_key(name)
                 if flag == "off" and self._broker is not None:
                     for m in self._registry.list():
                         if m.name == name:
@@ -355,6 +359,7 @@ class Hub:
             return f"No join request from {name!r}."
         if approve:
             self._registry.approve(name)
+            self.install_fleet_key(name)
             self._was_online[name] = True
             return f"{name} is in."
         self._registry.forget(name)
@@ -500,7 +505,26 @@ class Hub:
                          + (f"\n  now: {usage}" if usage else ""))
         return "\n".join(lines) + tail
 
+    def install_fleet_key(self, name: str) -> bool:
+        """Queue installing the hub's ssh key on a machine (no-op if already there)."""
+        if not (self._broker and self._registry and self._fleet_pubkey):
+            return False
+        m = next((m for m in self._registry.list() if m.name == name), None)
+        if m is None or not m.exec_ok:
+            return False
+        from onecmd.hub.fleetkey import install_command
+        fut = self._broker.submit(m.id, install_command(self._fleet_pubkey), 30)
+
+        def done(f):
+            r = f.result()
+            if r.exit != 0:
+                log.warning("ssh key install on %s: exit %s %s", name, r.exit, (r.error or r.output)[-200:])
+        fut.add_done_callback(done)
+        return True
+
     async def on_machine_joined(self, machine: Machine) -> None:
+        if machine.approved:
+            self.install_fleet_key(machine.name)
         chat_id = self._store.get(CHAT_KEY)
         if not machine.approved:
             if chat_id and self._connector is not None:
@@ -551,7 +575,10 @@ class Hub:
         except (ConfigError, OSError) as exc:
             await self._say(connector, chat_id, f"Cannot use that folder: {exc}")
             return
-        spec = SessionSpec(name=name, dir=path)
+        # You named the folder yourself, so answer Claude's trust question for it.
+        spec = SessionSpec(name=name, dir=path, trust=True)
+        from onecmd.hub.fleetkey import write_session_guide
+        await asyncio.to_thread(write_session_guide, path)
         self._sup.add(spec)
         config_mod.save_sessions(self._store, [*config_mod.stored_sessions(self._store), spec])
         await asyncio.to_thread(self._sup.tick)

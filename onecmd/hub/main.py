@@ -63,8 +63,14 @@ async def _run(cfg: HubConfig, claude: str) -> None:
     from onecmd.hub.tunnel import Tunnels
     broker = Broker() if cfg.public_url else None
     tunnels = Tunnels(broker) if broker else None
+    fleet_pubkey = None
+    if broker is not None:
+        from onecmd.hub import fleetkey
+        fleet_pubkey = fleetkey.ensure_key()
+        fleetkey.ensure_ssh_config()
     hub = Hub(store, sup, claude, owner_id=cfg.owner_id, pair_code=cfg.pair_code,
-              registry=registry, public_url=cfg.public_url, broker=broker)
+              registry=registry, public_url=cfg.public_url, broker=broker,
+              fleet_pubkey=fleet_pubkey)
     # Keep messages sent during a hub restart: an approval must not vanish.
     tg = TelegramConnector(token=cfg.token, drop_pending=False)
     hub.bind(tg)

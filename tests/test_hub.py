@@ -494,9 +494,7 @@ async def test_add_and_remove_session_from_chat(fake):
     assert "already" in c.sent[-1][1]
 
     assert _wait(lambda: "Trust" in tmuxctl.capture(tmux_name("a")))
-    events = sup.tick()
-    assert events and ".keys a y" in events[0]
-    await hub.on_message(c, "1", "1", ".keys a y")
+    assert sup.tick() == []                     # .add trusts the folder you named
     assert _wait(lambda: "Remote Control active" in tmuxctl.capture(tmux_name("a")))
 
     # Survives a hub restart: a new supervisor built from the store adopts it.
@@ -1379,3 +1377,65 @@ async def test_trust_button_answers_the_prompt(fake):
     assert "no longer waiting" in c.sent[-1][1]
     await hub.on_callback(c, "1", "1", "keys:a:rm -rf ~", "cb3")  # only y/n are ever typed
     assert "no longer waiting" in c.sent[-1][1] or c.sent[-1][1].startswith("Answered") is False
+
+
+# -- automation: hub ssh key, session guide, auto-trust -------------------------
+
+def test_fleetkey_setup(tmp_path):
+    from onecmd.hub import fleetkey
+    pub = fleetkey.ensure_key(tmp_path)
+    assert pub.startswith("ssh-ed25519 ") and pub.endswith(fleetkey.KEY_COMMENT)
+    assert fleetkey.ensure_key(tmp_path) == pub                       # stable
+    assert stat.S_IMODE((tmp_path / ".ssh" / "id_1cmd_fleet").stat().st_mode) == 0o600
+    fleetkey.ensure_ssh_config(tmp_path, cli="/x/1cmd")
+    fleetkey.ensure_ssh_config(tmp_path, cli="/x/1cmd")
+    cfg = (tmp_path / ".ssh" / "config").read_text()
+    assert cfg.count("Host m-*") == 1 and "ProxyCommand /x/1cmd connect %n" in cfg
+
+
+def test_fleetkey_install_command_is_idempotent(tmp_path):
+    from onecmd.hub import fleetkey
+    cmd = fleetkey.install_command("ssh-ed25519 AAAAtest 1cmd-hub-to-fleet")
+    env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"]}
+    for _ in range(2):
+        r = subprocess.run(["/bin/sh", "-c", cmd], env=env, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.strip() == "ok"
+    ak = tmp_path / ".ssh" / "authorized_keys"
+    assert ak.read_text().count("1cmd-hub-to-fleet") == 1
+    assert stat.S_IMODE(ak.stat().st_mode) == 0o600
+
+
+async def test_new_machine_gets_the_hub_key_automatically(live_hub, tmp_path):
+    import asyncio
+    hub, conn, reg, url = live_hub
+    hub._fleet_pubkey = "ssh-ed25519 AAAAautotest 1cmd-hub-to-fleet"
+    await hub.on_message(conn, "1", "1", ".join")
+    line = conn.sent[-1][1].split("<code>")[1].split("</code>")[0]
+    proc, env = await asyncio.to_thread(_join_machine, url, line, tmp_path / "m")
+    try:
+        ak = tmp_path / "m" / ".ssh" / "authorized_keys"
+        assert await asyncio.to_thread(_wait, lambda: ak.exists() and "AAAAautotest" in ak.read_text(), 20)
+    finally:
+        proc.terminate()
+        proc.wait(10)
+
+
+@needs_tmux
+async def test_add_trusts_the_folder_and_writes_the_guide(fake):
+    (fake / "ask_trust").touch()
+    claude = str(fake / "claude")
+    store = Store(str(fake / "s.sqlite"))
+    sup = Supervisor((), claude, store)
+    hub = Hub(store, sup, claude, owner_id=1)
+    c = FakeConnector()
+    work = fake / "proj"
+    work.mkdir()
+    await hub.on_message(c, "1", "1", f".add a {work}")
+    assert (work / "CLAUDE.md").read_text().startswith("# Working on the fleet")
+    assert _wait(lambda: "Trust" in tmuxctl.capture(tmux_name("a")))
+    assert sup.tick() == []                                     # answered, nothing to ask you
+    assert _wait(lambda: "Remote Control active" in tmuxctl.capture(tmux_name("a")))
+    (work / "CLAUDE.md").write_text("mine")
+    from onecmd.hub.fleetkey import write_session_guide
+    write_session_guide(str(work))
+    assert (work / "CLAUDE.md").read_text() == "mine"           # never overwrites yours
