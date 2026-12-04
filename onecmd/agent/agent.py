@@ -32,7 +32,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.6"
+VERSION = "0.7"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -452,7 +452,14 @@ def _job_loop(st, auth):
 def cmd_join(hub, token):
     hub = hub.rstrip("/")
     try:
-        resp = _post(hub + "/api/join", {"token": token, "inventory": inventory()})
+        body = {"token": token, "inventory": inventory()}
+        try:        # joining again from the same machine keeps its entry on the hub
+            old = _load()
+            if old.get("hub") == hub and old.get("id") and old.get("secret"):
+                body["previous"] = "%s.%s" % (old["id"], old["secret"])
+        except (OSError, ValueError, AttributeError):
+            pass
+        resp = _post(hub + "/api/join", body)
     except urllib.error.HTTPError as e:
         detail = ""
         try:

@@ -1739,3 +1739,34 @@ def test_mcp_server(tmp_path):
     mcp.serve(io.StringIO('{"jsonrpc":"2.0","id":7,"method":"ping"}\nnot json\n\n'), out)
     replies = [json.loads(l) for l in out.getvalue().splitlines()]
     assert replies[0] == {"jsonrpc": "2.0", "id": 7, "result": {}} and replies[1]["error"]["code"] == -32700
+
+
+def test_rejoining_machine_keeps_its_entry(tmp_path):
+    reg = Registry(str(tmp_path / "m.sqlite"))
+    m, secret = reg.join(reg.new_token(), INV)
+    reg.label(m.name, ["proj"])
+    reg.rename(m.name, "mine")
+    again, secret2 = reg.join(reg.new_token(), dict(INV, cpus=128), previous=f"{m.id}.{secret}")
+    assert (again.id, again.name) == (m.id, "mine") and secret2 != secret
+    assert [x.name for x in reg.list()] == ["mine"] and reg.list()[0].labels == ("proj",)
+    assert reg.list()[0].inventory["cpus"] == 128
+    assert reg.authenticate(f"{m.id}.{secret2}") == m.id and reg.authenticate(f"{m.id}.{secret}") is None
+    # A wrong or unknown previous credential is simply a new machine; a bad token still fails.
+    other, _ = reg.join(reg.new_token(), INV, previous=f"{m.id}.wrong")
+    assert other.id != m.id and len(reg.list()) == 2
+    assert reg.join("nope", INV, previous=f"{m.id}.{secret2}") is None
+
+
+async def test_running_the_join_line_twice_makes_one_machine(live_hub, tmp_path):
+    import asyncio
+    hub, conn, reg, url = live_hub
+    home = tmp_path / "m"
+    home.mkdir()
+    env = {"HOME": str(home), "PATH": os.environ["PATH"], "ONECMD_NO_SERVICE": "1"}
+    for _ in range(2):
+        await hub.on_message(conn, "1", "1", ".join")
+        line = conn.sent[-1][1].split("<code>")[1].split("</code>")[0]
+        r = await asyncio.to_thread(subprocess.run, ["sh", "-c", line], env=env,
+                                    capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+    assert len(reg.list()) == 1

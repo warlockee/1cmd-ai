@@ -290,7 +290,9 @@ def create_app(registry: Registry, public_url: str,
         origin = _origin(request)
         if guesses.blocked(origin):
             raise HTTPException(429, "too many wrong join codes; wait 15 minutes")
-        result = registry.join(token, inv, origin=origin)
+        previous = data.get("previous")
+        result = registry.join(token, inv, origin=origin,
+                               previous=previous if isinstance(previous, str) else None)
         if result is None:
             guesses.failed(origin)
             raise HTTPException(403, "join link expired or already used")

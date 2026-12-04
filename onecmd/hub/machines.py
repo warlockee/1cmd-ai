@@ -325,12 +325,15 @@ class Registry:
     # -- machines -----------------------------------------------------------
 
     def join(self, token: str, inventory: dict[str, Any],
-             origin: str = "") -> tuple[Machine, str] | None | str:
+             origin: str = "", previous: str | None = None) -> tuple[Machine, str] | None | str:
         """Enrol a machine.
 
         A one-time token (from .join) enrols it at once, and so does the
         standing invite key, unless invite_approval is on: then it enrols the
         machine as *pending* until the owner approves it.
+        *previous* is the 'id.secret' a machine already holds: when it is still
+        valid the machine keeps its entry (name, labels, settings) and only gets
+        a new secret, so running the join line twice does not make a duplicate.
         Returns (machine, secret); None if the token is not accepted; "full"
         if too many requests are already waiting.
         """
@@ -355,6 +358,20 @@ class Registry:
                 if waiting >= MAX_PENDING:
                     self._conn.commit()
                     return "full"
+            old_id, _, old_secret = (previous or "").partition(".")
+            if old_id and old_secret:
+                row = self._conn.execute(
+                    "SELECT secret_hash, name, joined_at, approved FROM machines WHERE id = ?",
+                    (old_id,)).fetchone()
+                if row and hmac.compare_digest(row[0], _digest(old_secret)):
+                    secret = secrets.token_urlsafe(32)
+                    approved = bool(row[3]) or approved
+                    self._conn.execute(
+                        "UPDATE machines SET secret_hash = ?, last_seen = ?, inventory = ?,"
+                        " approved = ?, origin = ? WHERE id = ?",
+                        (_digest(secret), now, json.dumps(inventory), int(approved), origin[:64], old_id))
+                    self._conn.commit()
+                    return Machine(old_id, row[1], row[2], now, inventory, approved, origin[:64]), secret
             base = auto_name(inventory)
             taken = {r[0] for r in self._conn.execute("SELECT name FROM machines")}
             name, n = base, 1
