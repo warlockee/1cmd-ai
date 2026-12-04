@@ -78,7 +78,7 @@ including ones behind NAT or a VPN, through its agents.
 
 - `1cmd ls` lists machines, the user to log in as, and whether they are online.
 - `1cmd ssh <machine>` opens a shell on one; `1cmd ssh <machine> <command>`
-  runs one command there, e.g. `1cmd ssh hgx-a800-22 nvidia-smi`.
+  runs one command there, e.g. `1cmd ssh cn-a800x8 nvidia-smi`.
 - Files: `scp -o ProxyCommand="1cmd connect %h" file <user>@m-<machine>:path`,
   or simply `ssh <user>@m-<machine>` / `scp ... <user>@m-<machine>:...`.
 

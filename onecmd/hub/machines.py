@@ -75,6 +75,49 @@ class GuessLimiter:
                 self._fails.append((self._clock(), origin))
 
 
+# Cloud region -> short place name used in machine names.
+_PLACES = (("us-", "us"), ("ca-", "ca"), ("eu-", "eu"), ("ap-southeast-1", "sg"),
+           ("ap-southeast-2", "au"), ("ap-northeast-2", "kr"), ("ap-northeast-", "jp"),
+           ("ap-east-", "hk"), ("ap-south-", "in"), ("cn-", "cn"), ("sa-", "br"),
+           ("me-", "me"), ("af-", "za"), ("il-", "il"), ("mx-", "mx"))
+_GPU_MODEL = re.compile(r"\b([A-Z]{1,2}\d{2,4}[A-Z]?)\b")
+
+
+def gpu_short(model: str) -> str:
+    """'NVIDIA H100 80GB HBM3' -> 'h100', 'NVIDIA RTX PRO 6000 Blackwell ...' -> 'p6k'."""
+    m = model.upper().replace("NVIDIA", "").replace("GEFORCE", "")
+    pro = re.search(r"RTX\s+PRO\s+(\d)000", m)
+    if pro:
+        return f"p{pro.group(1)}k"
+    rtx = re.search(r"RTX\s+(?:A)?(\d{4})", m)
+    if rtx and not _GPU_MODEL.search(m.replace("RTX", "")):
+        return rtx.group(1)
+    found = _GPU_MODEL.search(m)
+    if found:
+        return found.group(1).lower()
+    return re.sub(r"[^a-z0-9]", "", m.lower())[:8] or "gpu"
+
+
+def place(region: str) -> str:
+    for prefix, short in _PLACES:
+        if region.startswith(prefix):
+            return short
+    return ""
+
+
+def auto_name(inventory: dict[str, Any]) -> str:
+    """<place>-<gpu>x<count>, or <place>-cpu<cores>; place only when known."""
+    gpus = [g.get("name", "") for g in inventory.get("gpus") or [] if isinstance(g, dict)]
+    if gpus:
+        what = f"{gpu_short(max(set(gpus), key=gpus.count))}x{len(gpus)}"
+    else:
+        cores = inventory.get("cpus")
+        what = f"cpu{cores}" if isinstance(cores, int) and cores > 0 else ""
+    where = place(str(inventory.get("cloud_region") or ""))
+    name = "-".join(p for p in (where, what) if p)
+    return name if name and _VALID_NAME.match(name) else clean_name(str(inventory.get("hostname", "")))
+
+
 def clean_name(hostname: str) -> str:
     name = _NAME_OK.sub("-", (hostname or "").split(".")[0].lower()).strip("-")[:28]
     return name or "machine"
@@ -312,7 +355,7 @@ class Registry:
                 if waiting >= MAX_PENDING:
                     self._conn.commit()
                     return "full"
-            base = clean_name(str(inventory.get("hostname", "")))
+            base = auto_name(inventory)
             taken = {r[0] for r in self._conn.execute("SELECT name FROM machines")}
             name, n = base, 1
             while name in taken:

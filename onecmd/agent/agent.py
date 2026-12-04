@@ -32,7 +32,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.5"
+VERSION = "0.6"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -88,6 +88,30 @@ def _gpus():
     return gpus
 
 
+_region = None
+
+
+def _cloud_region():
+    """The AWS region this machine runs in, or "" (asked once, ~1 s at most)."""
+    global _region
+    if _region is not None:
+        return _region
+    _region = ""
+    base = "http://169.254.169.254/latest/"
+    try:
+        req = urllib.request.Request(base + "api/token", method="PUT",
+                                     headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"})
+        token = urllib.request.urlopen(req, timeout=0.5).read().decode()
+        req = urllib.request.Request(base + "meta-data/placement/region",
+                                     headers={"X-aws-ec2-metadata-token": token})
+        r = urllib.request.urlopen(req, timeout=0.5).read().decode().strip()
+        if r.replace("-", "").isalnum() and len(r) < 32:
+            _region = r
+    except Exception:
+        pass
+    return _region
+
+
 def inventory():
     try:
         disk = shutil.disk_usage(os.path.expanduser("~"))
@@ -108,6 +132,7 @@ def inventory():
         "video_devices": sorted(glob.glob("/dev/video*")),
         "user": os.environ.get("USER") or os.environ.get("LOGNAME") or "",
         "agent": VERSION,
+        "cloud_region": _cloud_region(),
     }
 
 

@@ -529,14 +529,14 @@ def test_registry_token_is_single_use_and_expires(tmp_path):
     t = reg.new_token()
     assert reg.token_valid(t) and not reg.token_valid("nope")
     machine, secret = reg.join(t, INV)
-    assert machine.name == "gpu-box"
+    assert machine.name == "a100x2"
     assert reg.join(t, INV) is None and not reg.token_valid(t)      # used
     assert reg.join("made-up-token-000000", INV) is None
     t2 = reg.new_token()
     clock.t += 16 * 60
     assert not reg.token_valid(t2) and reg.join(t2, INV) is None    # expired
     t3 = reg.new_token()
-    assert reg.join(t3, INV)[0].name == "gpu-box-2"                  # same hostname, new name
+    assert reg.join(t3, INV)[0].name == "a100x2-2"                  # same hostname, new name
 
     assert reg.authenticate(f"{machine.id}.{secret}") == machine.id
     assert reg.authenticate(f"{machine.id}.wrong") is None
@@ -549,7 +549,7 @@ def test_registry_token_is_single_use_and_expires(tmp_path):
     assert not reg.list()[0].online(clock.t)
     reg.heartbeat(machine.id, None)
     assert reg.list()[0].online(clock.t)
-    assert reg.forget("gpu-box") and not reg.forget("gpu-box")
+    assert reg.forget("a100x2") and not reg.forget("a100x2")
     assert reg.authenticate(f"{machine.id}.{secret}") is None
 
 
@@ -598,10 +598,10 @@ def test_machine_notices_offline_and_back(tmp_path):
     clock.t += 100
     assert hub.machine_notices() == []            # a missed beat or two is not offline
     clock.t += 100
-    assert hub.machine_notices() == ["gpu-box went offline (no check-in for 3m)."]
+    assert hub.machine_notices() == ["a100x2 went offline (no check-in for 3m)."]
     assert hub.machine_notices() == []
     reg.heartbeat(m.id, None)
-    assert hub.machine_notices() == ["gpu-box is back online."]
+    assert hub.machine_notices() == ["a100x2 is back online."]
 
 
 @pytest.fixture
@@ -733,11 +733,11 @@ def test_registry_invite_makes_pending_machines(tmp_path):
     assert reg.link_valid(key) and not reg.link_valid(key + "x")
     m, secret = reg.join(key, INV, origin="203.0.113.9")
     assert not m.approved and m.origin == "203.0.113.9"
-    assert reg.list() == [] and [p.name for p in reg.list(pending=True)] == ["gpu-box"]
+    assert reg.list() == [] and [p.name for p in reg.list(pending=True)] == ["a100x2"]
     assert reg.authenticate(f"{m.id}.{secret}") == m.id and not reg.is_approved(m.id)
-    assert reg.join(key, INV)[0].name == "gpu-box-2"            # the line is reusable
-    assert reg.approve("gpu-box") and not reg.approve("gpu-box")
-    assert reg.is_approved(m.id) and [x.name for x in reg.list()] == ["gpu-box"]
+    assert reg.join(key, INV)[0].name == "a100x2-2"            # the line is reusable
+    assert reg.approve("a100x2") and not reg.approve("a100x2")
+    assert reg.is_approved(m.id) and [x.name for x in reg.list()] == ["a100x2"]
 
     for _ in range(MAX_PENDING - 1):
         assert isinstance(reg.join(key, INV), tuple)
@@ -913,8 +913,8 @@ async def test_rename_machine(tmp_path):
     m, secret = reg.join(reg.new_token(), INV)
     reg.join(reg.new_token(), {"hostname": "other"})
     hub.machine_notices()
-    await hub.on_message(c, "1", "1", ".rename gpu-box GPU-6000")
-    assert c.sent[-1][1] == "gpu-box is now gpu-6000."
+    await hub.on_message(c, "1", "1", ".rename a100x2 GPU-6000")
+    assert c.sent[-1][1] == "a100x2 is now gpu-6000."
     assert reg.authenticate(f"{m.id}.{secret}") == m.id            # same machine, same secret
     assert sorted(x.name for x in reg.list()) == ["gpu-6000", "other"]
     for bad, why in ((".rename gpu-6000 other", "already"), (".rename gpu-6000 bad_name!", "Names:"),
@@ -986,7 +986,7 @@ async def test_dashboard_sign_in_and_data(live_hub):
     assert "innerHTML" not in page                                       # machine text is never parsed as HTML
     status, body, _ = await get(url + "/dash/data", headers={"Cookie": sid})
     data = json.loads(body)
-    assert data["machines"][0]["name"] == "gpu-box" and data["machines"][0]["online"] is True
+    assert data["machines"][0]["name"] == "a100x2" and data["machines"][0]["online"] is True
     assert data["machines"][0]["metrics"]["gpus"][0]["util"] == 96
     assert "secret" not in body and m.id not in body                     # nothing sensitive leaves
 
@@ -1070,22 +1070,22 @@ async def test_labels(tmp_path):
     c = FakeConnector()
     reg.join(reg.new_token(), INV)
     reg.join(reg.new_token(), {"hostname": "home-pc"})
-    await hub.on_message(c, "1", "1", ".label gpu-box Company 公司 gpu company")
-    assert c.sent[-1][1] == "gpu-box: company, 公司, gpu"                 # lowercased, no duplicates
-    await hub.on_message(c, "1", "1", ".unlabel gpu-box gpu nothere")
-    assert c.sent[-1][1] == "gpu-box: company, 公司"
+    await hub.on_message(c, "1", "1", ".label a100x2 Company 公司 gpu company")
+    assert c.sent[-1][1] == "a100x2: company, 公司, gpu"                 # lowercased, no duplicates
+    await hub.on_message(c, "1", "1", ".unlabel a100x2 gpu nothere")
+    assert c.sent[-1][1] == "a100x2: company, 公司"
     assert Registry(str(tmp_path / "m.sqlite")).list()[0].labels == ("company", "公司")   # persisted
-    for bad, why in ((".label gpu-box bad/label", "letters, digits"), (".label nope x", "No machine"),
-                     (".label gpu-box", "Usage"), (".label gpu-box a b c d e f g", "at most")):
+    for bad, why in ((".label a100x2 bad/label", "letters, digits"), (".label nope x", "No machine"),
+                     (".label a100x2", "Usage"), (".label a100x2 a b c d e f g", "at most")):
         await hub.on_message(c, "1", "1", bad)
         assert why in c.sent[-1][1]
     await hub.on_message(c, "1", "1", ".machines")
-    assert "gpu-box  [company, 公司] — online" in c.sent[-1][1] and "home-pc — online" in c.sent[-1][1]
+    assert "a100x2  [company, 公司] — online" in c.sent[-1][1] and "home-pc — online" in c.sent[-1][1]
     await hub.on_message(c, "1", "1", ".machines COMPANY")
-    assert "gpu-box" in c.sent[-1][1] and "home-pc" not in c.sent[-1][1]
+    assert "a100x2" in c.sent[-1][1] and "home-pc" not in c.sent[-1][1]
     await hub.on_message(c, "1", "1", ".machines nothing")
     assert c.sent[-1][1] == "No machines labelled nothing."
-    await hub.on_message(c, "1", "1", ".rename gpu-box g1")
+    await hub.on_message(c, "1", "1", ".rename a100x2 g1")
     assert reg.list()[0].labels == ("company", "公司")                    # labels follow a rename
 
 
@@ -1336,9 +1336,9 @@ def test_cli_ssh_fills_in_the_agent_user(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     calls = []
     monkeypatch.setattr(cli.os, "execvp", lambda f, a: calls.append(a))
-    cli.main(["ssh", "gpu-box", "uptime"])
-    cli.main(["ssh", "root@m-gpu-box"])
-    assert calls == [["ssh", "shanhai@m-gpu-box", "uptime"], ["ssh", "root@m-gpu-box"]]
+    cli.main(["ssh", "a100x2", "uptime"])
+    cli.main(["ssh", "root@m-a100x2"])
+    assert calls == [["ssh", "shanhai@m-a100x2", "uptime"], ["ssh", "root@m-a100x2"]]
     assert cli.main(["ssh", "nope"]) == 1
 
 
@@ -1584,3 +1584,26 @@ def test_machine_disk_full_is_reported_once(tmp_path):
     # A restarted hub remembers it already told you.
     again = Hub(store, Supervisor((), "claude", store), "claude", owner_id=1, registry=reg)
     assert again.machine_disk_notices() == []
+
+
+def test_auto_names():
+    from onecmd.hub.machines import auto_name, gpu_short
+    assert gpu_short("NVIDIA H100 80GB HBM3") == "h100"
+    assert gpu_short("NVIDIA A800-SXM4-80GB") == "a800"
+    assert gpu_short("NVIDIA RTX PRO 6000 Blackwell Server Edition") == "p6k"
+    assert gpu_short("NVIDIA GeForce RTX 4090") == "4090"
+    assert gpu_short("NVIDIA L40S") == "l40s"
+    assert gpu_short("NVIDIA B200") == "b200"
+    g = lambda n, k: [{"name": n, "vram_mb": 1}] * k
+    assert auto_name({"gpus": g("NVIDIA RTX PRO 6000 Blackwell", 2), "cloud_region": "us-east-2"}) == "us-p6kx2"
+    assert auto_name({"gpus": g("NVIDIA H100 80GB HBM3", 8)}) == "h100x8"
+    assert auto_name({"gpus": [], "cpus": 4, "cloud_region": "ap-southeast-1"}) == "sg-cpu4"
+    assert auto_name({"hostname": "Box.lan"}) == "box"
+
+
+def test_join_uses_the_auto_name(tmp_path):
+    reg = Registry(str(tmp_path / "m.sqlite"))
+    inv = dict(INV, gpus=[{"name": "NVIDIA A800-SXM4-80GB", "vram_mb": 81920}] * 8, cloud_region="")
+    a, _ = reg.join(reg.new_token(), inv)
+    b, _ = reg.join(reg.new_token(), inv)
+    assert (a.name, b.name) == ("a800x8", "a800x8-2")

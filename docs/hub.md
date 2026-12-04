@@ -62,7 +62,10 @@ Once the hub is up, a machine joins with one pasted line and no questions:
    in total per 15 minutes), which is what makes a short code safe.
 2. Paste it on the new machine. It needs only `curl` and `python3` (3.8+); no
    root, no open ports, nothing else installed.
-3. The bot tells you it joined, with what it found: GPUs, CPU, memory, disk,
+3. The machine is named `<place>-<gpu>x<count>` (e.g. `us-p6kx2`, `cn-a800x8`) or
+   `<place>-cpu<cores>`; the place is known for cloud machines, otherwise left
+   out. `.rename` changes it.
+4. The bot tells you it joined, with what it found: GPUs, CPU, memory, disk,
    Docker, cameras. `.machines` lists them; `.forget <name>` removes one.
 
 The machine only makes outbound HTTPS calls to the hub. It keeps a secret of
