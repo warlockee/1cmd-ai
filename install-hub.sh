@@ -77,7 +77,7 @@ if [ -f "$CONF" ]; then
 else
   TOKEN="${ONECMD_TELEGRAM_TOKEN:-}"
   if [ -z "$TOKEN" ]; then
-    [ -r /dev/tty ] || die "set ONECMD_TELEGRAM_TOKEN (no terminal to ask on)"
+    { : < /dev/tty; } 2>/dev/null || die "no terminal to ask for the bot token on: run this from an interactive shell, or set ONECMD_TELEGRAM_TOKEN"
     printf 'Telegram bot token (from @BotFather; input hidden): ' > /dev/tty
     IFS= read -rs TOKEN < /dev/tty; printf '\n' > /dev/tty
   fi
