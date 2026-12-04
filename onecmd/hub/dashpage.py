@@ -93,6 +93,7 @@ function card(m,updateCmd){const c=$("article","card"+(m.online?" on":" off"));
   const u=m.metrics;
   if(!u){const n=$("div","note");n.append(document.createTextNode("No live usage yet. Update its agent once: "),$("code",null,updateCmd));c.append(n);return c}
   const dp=pct(u.disk_used_gb,u.disk_total_gb),mp=pct(u.mem_used_mb,u.mem_total_mb);
+  if(m.online&&!m.agent_current)c.append($("div","note","Agent update pending (it updates itself within a minute or two)."));
   if(dp!=null&&dp>=90)c.append($("div","alert","▲ Disk almost full: "+(u.disk_total_gb-u.disk_used_gb)+" GB left"));
   else if(dp!=null&&dp>=80)c.append($("div","alert w","▲ Disk filling up: "+(u.disk_total_gb-u.disk_used_gb)+" GB left"));
   if(mp!=null&&mp>=90)c.append($("div","alert","▲ Memory almost full"));

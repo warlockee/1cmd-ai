@@ -1078,3 +1078,31 @@ async def test_labels(tmp_path):
     assert c.sent[-1][1] == "No machines labelled nothing."
     await hub.on_message(c, "1", "1", ".rename gpu-box g1")
     assert reg.list()[0].labels == ("company", "公司")                    # labels follow a rename
+
+
+def test_agent_never_installs_a_build_that_fails_its_trial(tmp_path, monkeypatch):
+    """Right checksum, but the new file cannot complete a check-in: keep the old one."""
+    import hashlib, importlib.util
+    spec = importlib.util.spec_from_file_location("agent_under_test2", AGENT_FILE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    target = tmp_path / "agent.py"
+    target.write_text("# installed\n")
+    monkeypatch.setattr(mod, "_self_path", lambda: str(target))
+    monkeypatch.setattr(mod.os, "execv", lambda *a: (_ for _ in ()).throw(AssertionError("must not exec")))
+    broken = b"import sys\nsys.exit(3)\n"
+
+    class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1): return broken
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: Resp())
+    mod._maybe_update("https://hub.example", hashlib.sha256(broken).hexdigest())
+    assert target.read_text() == "# installed\n"
+    assert not (tmp_path / "agent.py.new").exists()
+
+    # And it does not hammer the hub: the next attempt waits an hour.
+    calls = []
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: calls.append(1) or Resp())
+    mod._maybe_update("https://hub.example", hashlib.sha256(broken).hexdigest())
+    assert calls == []

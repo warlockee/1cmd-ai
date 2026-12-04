@@ -107,6 +107,10 @@ elif [ "$(id -u)" = 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl cat
 else
   pkill -f "$DIR/agent.py run" 2>/dev/null || true
   nohup "$PY" "$DIR/agent.py" run >"$DIR/agent.log" 2>&1 &
+  if command -v crontab >/dev/null 2>&1 && ! crontab -l 2>/dev/null | grep -q "1cmd/agent.py run"; then
+    { crontab -l 2>/dev/null; echo "@reboot $PY $DIR/agent.py run >$DIR/agent.log 2>&1"; } | crontab - \
+      && echo "1cmd: added a crontab @reboot entry so the agent starts after a reboot"
+  fi
 fi
 echo "1cmd: agent updated. From now on it updates itself."
 '''
@@ -127,12 +131,16 @@ def join_script(public_url: str, token: str) -> str:
             .replace("__TOKEN__", shlex.quote(token)))
 
 
+def current_agent_sha() -> str:
+    import hashlib
+    return hashlib.sha256(AGENT_FILE.read_bytes()).hexdigest()
+
+
 def create_app(registry: Registry, public_url: str,
                on_joined: JoinedFn | None = None) -> FastAPI:
     app = FastAPI(title="1cmd hub", docs_url=None, redoc_url=None, openapi_url=None)
     guesses = GuessLimiter(registry._clock)
-    import hashlib
-    agent_sha = hashlib.sha256(AGENT_FILE.read_bytes()).hexdigest()
+    agent_sha = current_agent_sha()
     base = public_url.rstrip("/")
     secure = base.startswith("https://")
     update_cmd = f"curl -fsSL {base}/update.sh | sh"
@@ -180,7 +188,9 @@ def create_app(registry: Registry, public_url: str,
         machines = [{"name": m.name, "online": m.online(now),
                      "last_seen_ago": max(0, round(now - m.last_seen)),
                      "inventory": {k: m.inventory.get(k) for k in ("gpus", "cpus", "mem_mb", "os", "docker")},
-                     "labels": list(m.labels), "metrics": m.metrics} for m in registry.list()]
+                     "labels": list(m.labels), "metrics": m.metrics,
+                     "agent_current": bool(m.metrics) and m.metrics.get("agent_sha") == agent_sha[:12]}
+                    for m in registry.list()]
         return JSONResponse({"machines": machines, "pending": len(registry.list(pending=True)),
                              "update_cmd": update_cmd}, headers=_NO_STORE)
 

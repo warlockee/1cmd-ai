@@ -25,7 +25,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.2"
+VERSION = "0.3"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 INVENTORY_EVERY = 3600      # resend inventory at least this often (seconds)
 
@@ -186,24 +186,43 @@ _last_update_try = 0.0
 
 
 def _maybe_update(hub, want):
-    """Install the hub's agent.py if it differs from this file, then re-exec."""
+    """Install the hub's agent.py if it differs from this file, then re-exec.
+
+    The new file must (1) match the checksum the hub announced and (2) prove
+    itself on this machine by completing one real check-in before it replaces
+    the running one.  A build that cannot start or cannot reach the hub is
+    never installed, so a bad release cannot cut a machine off.  The previous
+    file is kept as agent.py.bak.
+    """
     global _last_update_try
     if not want or want == _self_sha() or time.time() - _last_update_try < 3600:
         return
     _last_update_try = time.time()
+    path = _self_path()
+    tmp = path + ".new"
     try:
         req = urllib.request.Request(hub + "/agent.py", headers={"User-Agent": "1cmd-agent/" + VERSION})
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = resp.read(1024 * 1024)
         if hashlib.sha256(data).hexdigest() != want:
             return
-        compile(data, "agent.py", "exec")
-        path = _self_path()
-        tmp = path + ".new"
         with open(tmp, "wb") as f:
             f.write(data)
+        trial = subprocess.run([sys.executable, tmp, "run", "--once"], timeout=180,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if trial.returncode != 0:
+            os.remove(tmp)
+            return
+        try:
+            shutil.copyfile(path, path + ".bak")
+        except OSError:
+            pass
         os.replace(tmp, path)
     except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
         return
     os.execv(sys.executable, [sys.executable, path, "run"])
 
@@ -266,7 +285,9 @@ def cmd_run(once=False):
     interval, backoff = 30, 5
     last_inv, last_inv_at = None, 0.0
     while True:
-        body = {"agent": VERSION, "metrics": metrics()}
+        usage = metrics()
+        usage["agent_sha"] = _self_sha()[:12]
+        body = {"agent": VERSION, "metrics": usage}
         inv = inventory()
         if inv != last_inv or time.time() - last_inv_at > INVENTORY_EVERY:
             body["inventory"] = inv

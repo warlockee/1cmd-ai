@@ -134,6 +134,11 @@ class Hub:
         self._public_url = public_url
         self._connector: Any = None
         self._was_online: dict[str, bool] = {}
+        try:
+            from onecmd.hub.web import current_agent_sha
+            self._agent_sha = current_agent_sha()[:12]
+        except Exception:
+            self._agent_sha = ""
         if owner_id is not None:
             store.set(OWNER_KEY, str(owner_id))
 
@@ -367,6 +372,8 @@ class Hub:
         for m in machines:
             state = "online" if m.online(now) else f"offline, last seen {_fmt_duration(now - m.last_seen)} ago"
             usage = summarize_usage(m.metrics) if m.online(now) else ""
+            if m.online(now) and (m.metrics or {}).get("agent_sha") != self._agent_sha:
+                state += " · old agent" + ("" if m.metrics else f" (run once on it: curl -fsSL {self._public_url}/update.sh | sh)")
             tags = f"  [{', '.join(m.labels)}]" if m.labels else ""
             lines.append(f"{m.name}{tags} — {state}\n  {summarize(m.inventory)}"
                          + (f"\n  now: {usage}" if usage else ""))
