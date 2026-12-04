@@ -19,6 +19,8 @@ PROXY_PORT = int(os.environ.get("ONECMD_PROXY_PORT", "8788"))
 
 
 def connect(name: str, port: int = 22) -> int:
+    if name.startswith("m-"):      # ssh config Host m-* passes the whole hostname
+        name = name[2:]
     try:
         sock = socket.create_connection((PROXY_HOST, PROXY_PORT), timeout=20)
     except OSError as e:
