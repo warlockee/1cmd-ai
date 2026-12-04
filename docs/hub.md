@@ -103,6 +103,19 @@ add one (e.g. a project name; known labels are suggested); the chips above the
 cards filter by label. When a machine's disk passes 90% full the
 bot tells you once (again only after it has dropped below 85%).
 
+**Manage** on a machine's row opens its actions: one-click read-only checks (who
+is on the GPUs, top by CPU or memory, disk, containers, load and logins), a box
+to run any shell command with the output shown under it, the `1cmd ssh` line to
+copy, rename, turn commands off or on, and remove. **Run on all shown** does the
+same on every online machine the label filter shows. **Add machine** gives the
+one-time join line and the reusable one (show, replace, turn off); machines
+waiting for approval appear at the top with Approve and Deny.
+
+A signed-in browser can therefore run commands on every machine, like the
+Telegram account that owns the bot: use `.dash` only on your own devices, and
+`.dash signout` if one is lost. Every free-form command sent from the dashboard,
+and every removal, is also reported in the Telegram chat.
+
 Agents report usage with each check-in and replace themselves when the hub
 has a newer `agent.py` (verified by SHA-256). A machine that joined before
 this existed needs one manual update: `curl -fsSL https://<hub>/update.sh | sh`.

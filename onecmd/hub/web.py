@@ -153,7 +153,8 @@ POLL_HOLD = 25.0       # seconds a poll stays open; keep under the proxy's read 
 def create_app(registry: Registry, public_url: str,
                on_joined: JoinedFn | None = None, broker: Broker | None = None,
                poll_hold: float = POLL_HOLD, tunnels: Tunnels | None = None,
-               proxy_host: str | None = None, proxy_port: int = 0) -> FastAPI:
+               proxy_host: str | None = None, proxy_port: int = 0,
+               hub: Any | None = None) -> FastAPI:
     want_proxy = tunnels is not None and proxy_host and proxy_port
     lifespan = None
     if want_proxy:
@@ -222,9 +223,17 @@ def create_app(registry: Registry, public_url: str,
                      "last_seen_ago": max(0, round(now - m.last_seen)),
                      "inventory": {k: m.inventory.get(k) for k in ("gpus", "cpus", "mem_mb", "os", "docker")},
                      "labels": list(m.labels), "metrics": m.metrics, "exec_ok": m.exec_ok,
+                     "user": m.inventory.get("user") or "",
                      "agent_current": bool(m.metrics) and m.metrics.get("agent_sha") == agent_sha[:12]}
                     for m in registry.list()]
-        return JSONResponse({"machines": machines, "pending": len(registry.list(pending=True)),
+        from onecmd.hub.checks import CHECKS
+        from onecmd.hub.machines import summarize
+        waiting = [{"name": m.name, "origin": m.origin, "hardware": summarize(m.inventory)}
+                   for m in registry.list(pending=True)]
+        return JSONResponse({"machines": machines, "pending": len(waiting), "waiting": waiting,
+                             "actions": hub is not None and broker is not None,
+                             "checks": [[k, v[0]] for k, v in CHECKS.items()],
+                             "invite_on": registry.invite_key() is not None,
                              "update_cmd": update_cmd}, headers=_NO_STORE)
 
     @app.post("/dash/labels")
@@ -237,13 +246,9 @@ def create_app(registry: Registry, public_url: str,
         SameSite=Lax, and a foreign Origin is refused outright.
         """
         from fastapi.responses import JSONResponse
-        if not _signed_in(request):
-            return JSONResponse({"error": "Signed out. Send .dash to your bot."}, status_code=401)
-        origin = request.headers.get("origin")
-        if (request.headers.get("x-1cmd") != "1"
-                or not request.headers.get("content-type", "").startswith("application/json")
-                or (origin and origin.rstrip("/") != base)):
-            return JSONResponse({"error": "refused"}, status_code=403)
+        refused = _guard(request)
+        if refused is not None:
+            return refused
         data = await _json(request)
         name, add, remove = data.get("name"), data.get("add") or [], data.get("remove") or []
         if (not isinstance(name, str) or not isinstance(add, list) or not isinstance(remove, list)
@@ -254,6 +259,160 @@ def create_app(registry: Registry, public_url: str,
             return JSONResponse({"error": result}, status_code=400)
         log.info("dashboard: labels of %s are now %s", name, list(result))
         return JSONResponse({"labels": list(result)}, headers=_NO_STORE)
+
+    def _guard(request: Request, need_hub: bool = False):
+        """The reply that refuses a dashboard action, or None when it may go ahead."""
+        from fastapi.responses import JSONResponse
+        if not _signed_in(request):
+            return JSONResponse({"error": "Signed out. Send .dash to your bot."}, status_code=401)
+        origin = request.headers.get("origin")
+        if (request.headers.get("x-1cmd") != "1"
+                or not request.headers.get("content-type", "").startswith("application/json")
+                or (origin and origin.rstrip("/") != base)):
+            return JSONResponse({"error": "refused"}, status_code=403)
+        if need_hub and (hub is None or broker is None):
+            return JSONResponse({"error": "Actions are not available on this hub."}, status_code=503)
+        return None
+
+    runs: dict[str, dict[str, Any]] = {}       # commands started from the dashboard, kept 15 minutes
+    run_tasks: set[Any] = set()
+
+    @app.post("/dash/run")
+    async def dash_run(request: Request):
+        """Start a command (or a fixed check) on named machines; results are read from /dash/run/<id>."""
+        import asyncio
+        import secrets as _secrets
+
+        from fastapi.responses import JSONResponse
+
+        from onecmd.hub import jobs as jobs_mod
+        from onecmd.hub.checks import CHECKS
+        refused = _guard(request, need_hub=True)
+        if refused is not None:
+            return refused
+        data = await _json(request)
+        names, check, command = data.get("names"), data.get("check"), data.get("command")
+        timeout = data.get("timeout", jobs_mod.DEFAULT_TIMEOUT)
+        if (not isinstance(names, list) or not names or len(names) > 500
+                or not all(isinstance(n, str) for n in names)
+                or not isinstance(timeout, int) or not 1 <= timeout <= jobs_mod.MAX_TIMEOUT):
+            return JSONResponse({"error": "bad request"}, status_code=400)
+        if check is not None:
+            if check not in CHECKS:
+                return JSONResponse({"error": "unknown check"}, status_code=400)
+            command, timeout = CHECKS[check][1], 30
+        elif not isinstance(command, str) or not command.strip():
+            return JSONResponse({"error": "Type a command."}, status_code=400)
+        elif len(command) > jobs_mod.MAX_CMD:
+            return JSONResponse({"error": "That command is too long; put it in a script on the machine."},
+                                status_code=400)
+        wanted = set(names)
+        go, skipped = hub.eligible([m for m in registry.list() if m.name in wanted])
+        skipped += [f"{n}: no such machine" for n in sorted(wanted - {m.name for m in registry.list()})]
+        now = registry._clock()
+        for old in [k for k, v in runs.items() if now - v["at"] > 900]:
+            del runs[old]
+        if not go:
+            return JSONResponse({"job": None, "results": [], "skipped": skipped}, headers=_NO_STORE)
+        if len(runs) >= 100:
+            return JSONResponse({"error": "Too many commands running; try again in a minute."}, status_code=429)
+        job = _secrets.token_urlsafe(12)
+        state = runs[job] = {"at": now, "results": {m.name: {"name": m.name, "state": "running"} for m in go}}
+
+        async def one(m) -> None:
+            res = await hub.run_one(m, command, timeout)
+            state["results"][m.name] = {"name": m.name, "state": "done", "exit": res.exit,
+                                        "seconds": round(res.seconds, 1), "output": res.output,
+                                        "error": res.error}
+        for m in go:
+            task = asyncio.create_task(one(m))
+            run_tasks.add(task)
+            task.add_done_callback(run_tasks.discard)
+        log.info("dashboard: %s on %s", f"check {check}" if check else f"command ({len(command)} chars)",
+                 [m.name for m in go])
+        if check is None:      # the owner hears about every free-form command a browser sends
+            await hub.tell_owner("Dashboard ran on " + ", ".join(m.name for m in go) + ":\n" + command[:500])
+        return JSONResponse({"job": job, "results": list(state["results"].values()), "skipped": skipped},
+                            headers=_NO_STORE)
+
+    @app.get("/dash/run/{job}")
+    async def dash_run_state(job: str, request: Request):
+        from fastapi.responses import JSONResponse
+        if not _signed_in(request):
+            return JSONResponse({"error": "signed out"}, status_code=401, headers=_NO_STORE)
+        state = runs.get(job)
+        if state is None:
+            return JSONResponse({"error": "unknown run"}, status_code=404, headers=_NO_STORE)
+        results = list(state["results"].values())
+        return JSONResponse({"results": results, "done": all(r["state"] == "done" for r in results)},
+                            headers=_NO_STORE)
+
+    @app.post("/dash/machine")
+    async def dash_machine(request: Request):
+        """Rename or forget a machine, or turn commands to it on or off."""
+        from fastapi.responses import JSONResponse
+        refused = _guard(request, need_hub=True)
+        if refused is not None:
+            return refused
+        data = await _json(request)
+        name, action, value = data.get("name"), data.get("action"), data.get("value")
+        if not isinstance(name, str) or not name:
+            return JSONResponse({"error": "bad request"}, status_code=400)
+        if action == "rename" and isinstance(value, str):
+            new = value.strip().lower()
+            problem = hub.rename_machine(name, new) if new else "Type the new name."
+            if problem:
+                return JSONResponse({"error": problem}, status_code=400)
+            log.info("dashboard: %s renamed to %s", name, new)
+            return JSONResponse({"name": new}, headers=_NO_STORE)
+        if action == "exec" and isinstance(value, bool):
+            if not hub.set_exec(name, value):
+                return JSONResponse({"error": f"No machine named {name}."}, status_code=404)
+            log.info("dashboard: commands to %s turned %s", name, "on" if value else "off")
+            return JSONResponse({"exec_ok": value}, headers=_NO_STORE)
+        if action == "forget":
+            if not hub.forget_machine(name):
+                return JSONResponse({"error": f"No machine named {name}."}, status_code=404)
+            log.info("dashboard: forgot %s", name)
+            await hub.tell_owner(f"Dashboard: {name} was removed from the hub.")
+            return JSONResponse({"forgotten": name}, headers=_NO_STORE)
+        return JSONResponse({"error": "bad request"}, status_code=400)
+
+    @app.post("/dash/join")
+    async def dash_join(request: Request):
+        """A line that adds machines: one-time, or the reusable one (show, replace, turn off)."""
+        from fastapi.responses import JSONResponse
+
+        from onecmd.hub.machines import TOKEN_TTL
+        refused = _guard(request, need_hub=True)
+        if refused is not None:
+            return refused
+        kind = (await _json(request)).get("kind")
+        if kind == "once":
+            return JSONResponse({"line": hub.join_line(), "minutes": TOKEN_TTL // 60}, headers=_NO_STORE)
+        if kind in ("invite", "invite_reset"):
+            log.info("dashboard: invite line %s", "replaced" if kind == "invite_reset" else "shown")
+            return JSONResponse({"line": hub.invite_line(reset=kind == "invite_reset"),
+                                 "approval": registry._invite_approval}, headers=_NO_STORE)
+        if kind == "invite_off":
+            registry.disable_invite()
+            log.info("dashboard: invite line turned off")
+            return JSONResponse({"line": None}, headers=_NO_STORE)
+        return JSONResponse({"error": "bad request"}, status_code=400)
+
+    @app.post("/dash/decide")
+    async def dash_decide(request: Request):
+        """Approve or deny a machine that asked to join."""
+        from fastapi.responses import JSONResponse
+        refused = _guard(request, need_hub=True)
+        if refused is not None:
+            return refused
+        data = await _json(request)
+        name, approve = data.get("name"), data.get("approve")
+        if not isinstance(name, str) or not isinstance(approve, bool):
+            return JSONResponse({"error": "bad request"}, status_code=400)
+        log.info("dashboard: %s %s", "approved" if approve else "denied", name)
+        return JSONResponse({"message": hub._decide(approve, name)}, headers=_NO_STORE)
 
     async def _json(request: Request) -> dict[str, Any]:
         raw = await request.body()

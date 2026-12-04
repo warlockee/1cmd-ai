@@ -217,8 +217,7 @@ class Hub:
                                 "(an https:// address that reaches it) in ~/.1cmd/hub.toml "
                                 "and restart the hub.")
                 return
-            token = self._registry.new_token()
-            line = f"curl -fsSL {self._public_url}/j/{token} | sh"
+            line = self.join_line()
             await self._say(connector, chat_id,
                             "Paste this on the new machine "
                             f"(works once, for {TOKEN_TTL // 60} minutes):\n\n"
@@ -251,16 +250,9 @@ class Hub:
             flag = flag.strip().lower()
             if self._registry is None or not name or flag not in ("on", "off"):
                 await self._say(connector, chat_id, "Usage: .exec <machine> on|off")
-            elif not self._registry.set_exec(name, flag == "on"):
+            elif not self.set_exec(name, flag == "on"):
                 await self._say(connector, chat_id, f"No machine named {name!r}. See .machines")
             else:
-                if flag == "on":
-                    self.install_fleet_key(name)
-                if flag == "off" and self._broker is not None:
-                    for m in self._registry.list():
-                        if m.name == name:
-                            with self._broker._lock:
-                                self._broker._queues.pop(m.id, None)
                 await self._say(connector, chat_id, f"{name}: commands from the hub are now {flag}."
                                 + ("" if flag == "on" else " Anything queued for it is dropped."))
         elif cmd in (".label", ".unlabel"):
@@ -281,13 +273,10 @@ class Hub:
             if self._registry is None or not old or not new:
                 await self._say(connector, chat_id, "Usage: .rename <machine> <new name>")
                 return
-            problem = self._registry.rename(old, new)
-            if problem is None and old in self._was_online:
-                self._was_online[new] = self._was_online.pop(old)
+            problem = self.rename_machine(old, new)
             await self._say(connector, chat_id, problem or f"{old} is now {new}.")
         elif cmd == ".forget":
-            if self._registry is not None and rest and self._registry.forget(rest):
-                self._was_online.pop(rest, None)
+            if rest and self.forget_machine(rest):
                 await self._say(connector, chat_id,
                                 f"Forgot {rest}. Its agent stops by itself at its next check-in.")
             else:
@@ -349,10 +338,7 @@ class Hub:
         if rest not in ("", "reset"):
             await self._say(connector, chat_id, "Usage: .invite | .invite reset | .invite off")
             return
-        key = self._registry.invite_key()
-        if rest == "reset" or key is None:
-            key = self._registry.reset_invite()
-        line = f"curl -fsSL {self._public_url}/j/{key} | sh"
+        line = self.invite_line(reset=rest == "reset")
         await self._say(connector, chat_id,
                         "Reusable line for any new machine:\n\n"
                         f"<code>{html.escape(line)}</code>\n\n"
@@ -445,18 +431,7 @@ class Hub:
         if not machines:
             await self._say(connector, chat_id, f"No machine or label named {target!r}. See .machines")
             return
-        now = self._registry._clock()
-        skipped, go = [], []
-        for m in machines:
-            if not m.exec_ok:
-                skipped.append(f"{m.name}: commands are off (.exec {m.name} on)")
-            elif not m.online(now):
-                skipped.append(f"{m.name}: offline")
-            elif not self._broker.listening(m.id):
-                skipped.append(f"{m.name}: its agent is not accepting commands yet "
-                               "(still updating, or the hub just restarted; try again in a minute)")
-            else:
-                go.append(m)
+        go, skipped = self.eligible(machines)
         if len(machines) > 1 or skipped:
             head = f"Running on {len(go)} machine(s)" + (": " + ", ".join(m.name for m in go) if go else "")
             await self._say(connector, chat_id, html.escape("\n".join([head] + skipped)))
@@ -470,13 +445,7 @@ class Hub:
     async def _run_and_report(self, connector: Any, chat_id: str, machines: list[Machine],
                               command: str, timeout: int) -> None:
         async def one(m: Machine) -> None:
-            fut = self._broker.submit(m.id, command, timeout)
-            try:
-                res = await asyncio.wait_for(asyncio.wrap_future(fut), timeout + 20)
-            except asyncio.TimeoutError:
-                self._broker.abandon(fut, "")
-                res = jobs_mod.Result(None, "", 0.0, f"no answer within {timeout + 20}s; "
-                                      "the command may still be running there")
+            res = await self.run_one(m, command, timeout)
             if res.exit is None:
                 text = f"{m.name} — {res.error}"
                 await self._say(connector, chat_id, html.escape(text))
@@ -491,6 +460,90 @@ class Hub:
 
     def bind(self, connector: Any) -> None:
         self._connector = connector
+
+    # -- actions shared by the Telegram commands and the dashboard ---------------
+
+    def join_line(self) -> str | None:
+        """A line that adds one machine (works once)."""
+        if self._registry is None or not self._public_url:
+            return None
+        return f"curl -fsSL {self._public_url}/j/{self._registry.new_token()} | sh"
+
+    def invite_line(self, reset: bool = False) -> str | None:
+        """The reusable line; made if there is none, replaced if *reset*."""
+        if self._registry is None or not self._public_url:
+            return None
+        key = self._registry.invite_key()
+        if reset or key is None:
+            key = self._registry.reset_invite()
+        return f"curl -fsSL {self._public_url}/j/{key} | sh"
+
+    def rename_machine(self, old: str, new: str) -> str | None:
+        """Returns what is wrong, or None when renamed."""
+        if self._registry is None:
+            return "This hub has no machines."
+        problem = self._registry.rename(old, new)
+        if problem is None and old in self._was_online:
+            self._was_online[new] = self._was_online.pop(old)
+        return problem
+
+    def forget_machine(self, name: str) -> bool:
+        if self._registry is None:
+            return False
+        mid = next((m.id for m in self._registry.list() + self._registry.list(pending=True)
+                    if m.name == name), None)
+        if not self._registry.forget(name):
+            return False
+        self._was_online.pop(name, None)
+        if mid and self._broker is not None:
+            self._broker.drop_machine(mid)
+        return True
+
+    def set_exec(self, name: str, on: bool) -> bool:
+        if self._registry is None or not self._registry.set_exec(name, on):
+            return False
+        if on:
+            self.install_fleet_key(name)
+        elif self._broker is not None:
+            for m in self._registry.list():
+                if m.name == name:
+                    with self._broker._lock:
+                        self._broker._queues.pop(m.id, None)
+        return True
+
+    def eligible(self, machines: list[Machine]) -> tuple[list[Machine], list[str]]:
+        """Split into machines a command can reach now, and why not for the rest."""
+        now = self._registry._clock()
+        skipped, go = [], []
+        for m in machines:
+            if not m.exec_ok:
+                skipped.append(f"{m.name}: commands are off (.exec {m.name} on)")
+            elif not m.online(now):
+                skipped.append(f"{m.name}: offline")
+            elif self._broker is None or not self._broker.listening(m.id):
+                skipped.append(f"{m.name}: its agent is not accepting commands yet "
+                               "(still updating, or the hub just restarted; try again in a minute)")
+            else:
+                go.append(m)
+        return go, skipped
+
+    async def run_one(self, m: Machine, command: str, timeout: int) -> "jobs_mod.Result":
+        fut = self._broker.submit(m.id, command, timeout)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(fut), timeout + 20)
+        except asyncio.TimeoutError:
+            self._broker.abandon(fut, "")
+            return jobs_mod.Result(None, "", 0.0, f"no answer within {timeout + 20}s; "
+                                   "the command may still be running there")
+
+    async def tell_owner(self, text: str) -> None:
+        """A line in the owner's Telegram chat (escaped here)."""
+        chat_id = self._store.get(CHAT_KEY)
+        if chat_id and self._connector is not None:
+            try:
+                await self._say(self._connector, chat_id, html.escape(text))
+            except Exception:
+                log.warning("could not tell the owner: %s", text[:80])
 
     def _format_machines(self, label: str = "") -> str:
         machines = self._registry.list() if self._registry else []

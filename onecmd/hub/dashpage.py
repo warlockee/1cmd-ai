@@ -36,7 +36,37 @@ button{font:inherit;color:inherit}
 :focus-visible{outline:2px solid var(--busy);outline-offset:2px;border-radius:4px}
 header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
 h1{font-size:22px;margin:0;font-weight:650;letter-spacing:-.01em}
-#stamp{color:var(--ink2);font-size:12px;margin-left:auto}
+#stamp{color:var(--ink2);font-size:12px}
+.hbtns{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
+.btn{font-size:13px;padding:4px 12px;border-radius:7px;border:1px solid var(--rule);background:var(--surface);cursor:pointer;min-height:30px;white-space:nowrap}
+.btn:hover{border-color:var(--ink2)}
+.btn.pri{background:var(--ink);color:var(--surface);border-color:var(--ink)}
+.btn.sm{font-size:12px;padding:2px 10px;min-height:26px}
+.btn.danger{color:var(--crit);border-color:var(--crit)}
+.btn[aria-expanded="true"]{background:var(--track)}
+.btn:disabled{opacity:.45;cursor:default}
+.panel{background:var(--surface);border:1px solid var(--rule);border-radius:10px;padding:14px 16px;margin-top:14px;display:grid;gap:10px}
+.panel h2{font-size:14px;margin:0;font-weight:650}
+.panel p{margin:0;color:var(--ink2);font-size:13px}
+.line{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.line code{font-size:13px;padding:6px 10px;user-select:all}
+.ops{padding:12px 16px 16px;display:grid;gap:12px;border-top:1px dashed var(--rule);background:color-mix(in srgb,var(--bg) 55%,var(--surface))}
+.runbox{display:grid;gap:8px}
+.checks,.admin{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.admin{gap:8px 10px;font-size:12px;color:var(--ink2)}
+.cmdline{display:flex;gap:8px;flex-wrap:wrap}
+.cmdin,.sel,.txtin{font:13px var(--mono);padding:5px 10px;border-radius:7px;border:1px solid var(--rule);background:var(--surface);color:var(--ink);min-height:30px}
+.cmdin{flex:1 1 16em}
+.sel{font-family:inherit;font-size:12px}
+.outs{display:grid;gap:6px}
+.outs:empty{display:none}
+.outtitle{font:12px var(--mono);color:var(--ink2);overflow-wrap:anywhere;max-height:3em;overflow:hidden}
+.outhead{font-size:12px;font-weight:600}
+.outhead.bad{color:var(--crit)}
+.outhead.run{color:var(--ink2);font-weight:400}
+pre.out{font:12px/1.5 var(--mono);background:var(--surface);border:1px solid var(--rule);border-radius:7px;padding:10px 12px;max-height:24em;overflow:auto;white-space:pre;margin:0}
+.err{color:var(--crit);font-size:12px}
+.manage{margin-left:auto;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-weight:400}
 /* the pool at a glance */
 .glance{display:grid;grid-template-columns:repeat(auto-fit,minmax(11em,1fr));gap:1px;background:var(--rule);
 border:1px solid var(--rule);border-radius:10px;overflow:hidden;margin:16px 0 14px}
@@ -121,7 +151,8 @@ code{font:12px var(--mono);background:var(--track);padding:2px 5px;border-radius
 }
 @media(max-width:480px){.fact .n small{display:block;margin-top:2px}}
 </style></head><body><main>
-<header><h1>Machines</h1><span id="stamp"></span></header>
+<header><h1>Machines</h1><span id="stamp"></span><div class="hbtns" id="hbtns"></div></header>
+<div id="panels"></div>
 <section class="glance" id="glance" aria-label="The pool at a glance"></section>
 <div class="bar"><nav class="filters" id="filters" aria-label="Filter by label"></nav>
 <div class="legend" aria-label="GPU cells"><span><i class="key b"></i>computing</span><span><i class="key h"></i>memory held, idle</span><span><i class="key"></i>free</span></div></div>
@@ -139,13 +170,102 @@ const gstate=x=>{const vp=pct(x.mem_used_mb,x.mem_total_mb)||0;return (x.util||0
 function hw(inv){const out=[];const g=inv.gpus||[];if(g.length){const c={};g.forEach(x=>{const k=(x.name||"GPU").replace(/^NVIDIA /,"")+" "+Math.round((x.vram_mb||0)/1024)+" GB";c[k]=(c[k]||0)+1});
   Object.keys(c).forEach(k=>out.push(c[k]+"× "+k))}
   if(inv.cpus)out.push(inv.cpus+" cores");if(inv.mem_mb)out.push(Math.round(inv.mem_mb/1024)+" GB RAM");if(inv.os)out.push(inv.os);return out.join(", ")}
-let pick=localStorage.getItem("label")||"",last=null,editing=false;const open=new Set();
-async function setLabels(name,add,remove){
-  const r=await fetch("/dash/labels",{method:"POST",headers:{"Content-Type":"application/json","X-1cmd":"1"},
-    body:JSON.stringify({name,add,remove})});
+let pick=localStorage.getItem("label")||"",last=null,editing=false,composing=false,shown=[];const open=new Set();
+// What the page remembers between refreshes: one record per machine, "*" for all shown, "+" for adding.
+const ui=new Map();const S=k=>{if(!ui.has(k))ui.set(k,{});return ui.get(k)};
+async function post(path,body){
+  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-1cmd":"1"},body:JSON.stringify(body)});
   let d={};try{d=await r.json()}catch(e){}
-  if(!r.ok)throw new Error(d.error||"Could not save ("+r.status+")");
-  return d.labels}
+  if(!r.ok)throw new Error(d.error||"That did not work ("+r.status+")");
+  return d}
+async function setLabels(name,add,remove){return (await post("/dash/labels",{name,add,remove})).labels}
+function copyBtn(text){const b=$("button","btn sm","Copy");b.type="button";b.onclick=async()=>{
+  try{await navigator.clipboard.writeText(text);b.textContent="Copied"}catch(e){b.textContent="Select and copy"}
+  setTimeout(()=>{b.textContent="Copy"},1500)};return b}
+function act(st,fn){return async()=>{st.err="";try{await fn()}catch(e){st.err=e.message}await tick(true)}}
+// ---- running commands
+function paint(st){const o=st.outEl;if(!o)return;const r=st.run,sig=JSON.stringify(r||0);if(o._sig===sig)return;o._sig=sig;
+  o.replaceChildren();if(!r)return;
+  o.append($("div","outtitle","$ "+r.title));
+  if(r.error)o.append($("div","outhead bad",r.error));
+  (r.skipped||[]).forEach(t=>o.append($("div","outhead bad","skipped "+t)));
+  (r.results||[]).forEach(x=>{const running=x.state!=="done",none=!running&&x.exit==null;
+    o.append($("div","outhead"+(running?" run":(none||x.exit!==0)?" bad":""),
+      x.name+" — "+(running?"running…":none?x.error:"exit "+x.exit+" · "+x.seconds+"s")));
+    if(!running&&!none)o.append($("pre","out",(x.output||"").replace(/\n+$/,"")||"(no output)"))})}
+async function follow(st){const run=st.run;
+  while(st.run===run&&!run.done){await new Promise(r=>setTimeout(r,1000));
+    try{const r=await fetch("/dash/run/"+run.job,{cache:"no-store"});if(!r.ok)throw new Error("Lost track of this run ("+r.status+"). It may still be running there.");
+      const d=await r.json();run.results=d.results;run.done=d.done}catch(e){run.error=e.message;run.done=true}
+    if(st.run===run)paint(st)}}
+async function start(st,names,what,title){if(!names.length)return;
+  const run=st.run={title,results:names.map(n=>({name:n,state:"running"})),skipped:[],done:false};paint(st);
+  try{const d=await post("/dash/run",Object.assign({names},what));if(st.run!==run)return;
+    run.skipped=d.skipped;run.results=d.results;run.job=d.job;if(!d.job){run.done=true;paint(st);return}
+    paint(st);follow(st)}catch(e){run.error=e.message;run.results=[];run.done=true;paint(st)}}
+function runBox(st,key,names){const box=$("div","runbox"),checks=$("div","checks");
+  (last.checks||[]).forEach(([k,l])=>{const b=$("button","btn sm",l);b.type="button";b.onclick=()=>start(st,names(),{check:k},l);checks.append(b)});
+  const f=$("form","cmdline"),i=$("input","cmdin"),sel=$("select","sel"),go=$("button","btn pri","Run");
+  i.placeholder="shell command, e.g. nvidia-smi";i.value=st.cmd||"";i.maxLength=4000;i.spellcheck=false;i.autocomplete="off";
+  i.setAttribute("autocapitalize","off");i.setAttribute("aria-label","Command");i.dataset.key="cmd:"+key;i.oninput=()=>{st.cmd=i.value};
+  [[60,"1 min limit"],[300,"5 min limit"],[600,"10 min limit"]].forEach(([v,t])=>{const o=$("option",null,t);o.value=v;sel.append(o)});
+  sel.value=st.limit||60;sel.onchange=()=>{st.limit=+sel.value};sel.setAttribute("aria-label","Time limit");sel.dataset.key="lim:"+key;
+  go.type="submit";f.onsubmit=e=>{e.preventDefault();const c=i.value.trim();if(c)start(st,names(),{command:c,timeout:st.limit||60},c)};
+  f.append(i,sel,go);const out=st.outEl||$("div","outs");st.outEl=out;out._sig=null;paint(st);
+  box.append(checks,f,out);return box}
+// ---- one machine's actions
+function ops(m){const st=S(m.name),p=$("div","ops");
+  if(!last.actions){p.append($("div","note","Actions are not available on this hub."));return p}
+  if(m.online&&m.exec_ok!==false)p.append(runBox(st,m.name,()=>[m.name]));
+  else p.append($("div","note",m.online?"Commands to this machine are turned off.":"Offline: commands cannot reach it."));
+  const a=$("div","admin");
+  if(st.mode==="rename"){const f=$("form","line"),i=$("input","txtin"),ok=$("button","btn sm pri","Save"),no=$("button","btn sm","Cancel");
+    i.value=st.newName==null?m.name:st.newName;i.maxLength=32;i.spellcheck=false;i.autocomplete="off";i.setAttribute("autocapitalize","off");
+    i.setAttribute("aria-label","New name for "+m.name);i.dataset.key="ren:"+m.name;i.oninput=()=>{st.newName=i.value};
+    ok.type="submit";no.type="button";no.onclick=()=>{st.mode="";st.err="";render(last)};
+    f.onsubmit=e=>{e.preventDefault();act(st,async()=>{const d=await post("/dash/machine",{name:m.name,action:"rename",value:i.value});
+      st.mode="";st.newName=null;st.outEl=null;ui.set(d.name,st);ui.delete(m.name);["","ops:"].forEach(k=>{if(open.delete(k+m.name))open.add(k+d.name)})})()};
+    f.append(i,ok,no);a.append(f)}
+  else if(st.mode==="forget"){const yes=$("button","btn sm danger","Remove "+m.name),no=$("button","btn sm","Cancel");
+    yes.onclick=act(st,async()=>{await post("/dash/machine",{name:m.name,action:"forget"});ui.delete(m.name)});
+    no.onclick=()=>{st.mode="";render(last)};
+    a.append($("span",null,"Remove it from the hub? Its labels go with it and its agent stops itself."),yes,no)}
+  else{const ssh=$("span","line");ssh.append($("code",null,"1cmd ssh "+m.name),copyBtn("1cmd ssh "+m.name));ssh.title="Run this on the hub host";
+    const ren=$("button","btn sm","Rename"),ex=$("button","btn sm",m.exec_ok===false?"Turn commands on":"Turn commands off"),fg=$("button","btn sm danger","Remove");
+    ren.onclick=()=>{st.mode="rename";st.newName=null;render(last);const i=document.querySelector('[data-key="ren:'+CSS.escape(m.name)+'"]');if(i){i.focus();i.select()}};
+    ex.onclick=act(st,()=>post("/dash/machine",{name:m.name,action:"exec",value:m.exec_ok===false}));
+    fg.onclick=()=>{st.mode="forget";render(last)};
+    a.append(ssh,ren,ex,fg)}
+  p.append(a);if(st.err)p.append($("div","err",st.err));return p}
+// ---- panels above the board
+function addPanel(){const st=S("+"),p=$("section","panel");p.append($("h2",null,"Add a machine"));
+  const get=kind=>act(st,async()=>{const d=await post("/dash/join",{kind});if(kind==="once"){st.once=d.line;st.minutes=d.minutes}else{st.invite=d.line;st.approval=d.approval}});
+  if(st.once){p.append($("p",null,"Paste this on the new machine. It needs only curl and python3, no root. Works once, for "+st.minutes+" minutes."));
+    const l=$("div","line");l.append($("code",null,st.once),copyBtn(st.once));p.append(l)}
+  const more=$("div","line"),again=$("button","btn sm",st.once?"New one-time line":"One-time line");again.onclick=get("once");more.append(again);
+  if(st.invite){p.append($("p",null,"Reusable line: every machine that runs it "+(st.approval?"asks to join and waits for your approval.":"joins straight away.")+" Anyone who has it can join, so replace it if it leaks."));
+    const l=$("div","line");l.append($("code",null,st.invite),copyBtn(st.invite));p.append(l)}
+  const inv=$("button","btn sm",st.invite?"Replace reusable line":last.invite_on?"Show reusable line":"Make a reusable line");
+  inv.onclick=get(st.invite?"invite_reset":"invite");more.append(inv);
+  if(last.invite_on||st.invite){const off=$("button","btn sm","Turn reusable line off");off.onclick=get("invite_off");more.append(off)}
+  p.append(more);if(st.err)p.append($("div","err",st.err));return p}
+function bulkPanel(){const st=S("*"),p=$("section","panel"),can=shown.filter(m=>m.online&&m.exec_ok!==false).map(m=>m.name);
+  p.append($("h2",null,"Run on "+can.length+" machine"+(can.length===1?"":"s")),
+    $("p",null,(pick?"The machines shown by the filter":"Every machine")+" that is online: "+(can.join(", ")||"none")+"."));
+  p.append(runBox(st,"*",()=>shown.filter(m=>m.online&&m.exec_ok!==false).map(m=>m.name)));return p}
+function waitingPanel(d){const st=S("?"),p=$("section","panel");p.append($("h2",null,"Asking to join"),
+    $("p",null,"The name and hardware are what each machine says about itself. Approve only machines you just ran the line on."));
+  d.waiting.forEach(w=>{const l=$("div","line"),y=$("button","btn sm pri","Approve"),n=$("button","btn sm","Deny");
+    y.onclick=act(st,()=>post("/dash/decide",{name:w.name,approve:true}));n.onclick=act(st,()=>post("/dash/decide",{name:w.name,approve:false}));
+    l.append($("code",null,w.name),$("span","hw",w.hardware+" · from "+(w.origin||"unknown address")),y,n);p.append(l)});
+  if(st.err)p.append($("div","err",st.err));return p}
+function chrome(d){const h=document.getElementById("hbtns"),ps=[];
+  if(d.actions){const mk=(k,t)=>{const st=S(k),b=$("button","btn",t);b.setAttribute("aria-expanded",String(!!st.open));
+      b.onclick=()=>{st.open=!st.open;if(k==="+"&&st.open&&!st.once){act(st,async()=>{const r=await post("/dash/join",{kind:"once"});st.once=r.line;st.minutes=r.minutes})()}else render(last)};return b};
+    h.replaceChildren(mk("*","Run on all shown"),mk("+","Add machine"));
+    if((d.waiting||[]).length)ps.push(waitingPanel(d));if(S("+").open)ps.push(addPanel());if(S("*").open)ps.push(bulkPanel())}
+  else h.replaceChildren();
+  document.getElementById("panels").replaceChildren(...ps)}
 function allLabels(){return last?[...new Set(last.machines.flatMap(m=>m.labels||[]))].sort():[]}
 function tags(m){const t=$("div","tags");
   (m.labels||[]).forEach(l=>{const s=$("span","tag",l);const x=$("button",null,"×");
@@ -177,11 +297,14 @@ function gpus(m,u){const box=$("div","gpus");const g=(u&&u.gpus)||[];const n=((m
 function detail(u){const d=$("div","detail");(u.gpus||[]).forEach(x=>{const r=$("div");
   r.append($("b",null,"GPU "+x.index),$("span",null,x.util==null?"–":x.util+"%"),$("span",null,gb(x.mem_used_mb||0)+" / "+gb(x.mem_total_mb||0)+" GB"),$("span",null,x.temp_c!=null?x.temp_c+"°C":""));d.append(r)});return d}
 function machine(m,updateCmd){const el=$("article","m"+(m.online?"":" off")),row=$("div","row"),who=$("div","who");
-  const nm=$("div","name");nm.append($("span","dot"),document.createTextNode(m.name));who.append(nm);
+  const nm=$("div","name"),mg=$("button","btn sm manage",open.has("ops:"+m.name)?"Close":"Manage");
+  mg.setAttribute("aria-expanded",String(open.has("ops:"+m.name)));mg.setAttribute("aria-label",(open.has("ops:"+m.name)?"Close actions for ":"Manage ")+m.name);
+  mg.onclick=()=>{const k="ops:"+m.name;open.has(k)?open.delete(k):open.add(k);render(last)};
+  nm.append($("span","dot"),document.createTextNode(m.name),mg);who.append(nm);
   if(!m.online)who.append($("div","state","offline, last seen "+ago(m.last_seen_ago)+" ago"));
   who.append($("div","hw",hw(m.inventory||{})),tags(m));
   const u=m.metrics;row.append(who);
-  if(!u){const n=$("div","note");n.style.gridColumn="2 / -1";n.append(document.createTextNode("No live usage yet. Update its agent once: "),$("code",null,updateCmd));row.append(n);el.append(row);return el}
+  if(!u){const n=$("div","note");n.style.gridColumn="2 / -1";n.append(document.createTextNode("No live usage yet. Update its agent once: "),$("code",null,updateCmd));row.append(n);el.append(row);if(open.has("ops:"+m.name))el.append(ops(m));return el}
   if(m.online&&!m.agent_current)who.append($("div","note","agent update pending"));
   const g=gpus(m,u);
   if((u.gpus||[]).length){const b=$("button","more",open.has(m.name)?"Hide each GPU":"Show each GPU");b.setAttribute("aria-expanded",String(open.has(m.name)));
@@ -190,16 +313,22 @@ function machine(m,updateCmd){const el=$("article","m"+(m.online?"":" off")),row
   row.append(g,meter("CPU",cpu,((m.inventory||{}).cpus||"?")+" cores",""),
     meter("Memory",mp,mp==null?"":gb(u.mem_total_mb-u.mem_used_mb)+" GB free",sevOf(mp)),
     meter("Disk",dp,dp==null?"":(u.disk_total_gb-u.disk_used_gb)+" GB free",sevOf(dp)));
-  el.append(row);if(open.has(m.name)&&(u.gpus||[]).length)el.append(detail(u));return el}
+  el.append(row);if(open.has(m.name)&&(u.gpus||[]).length)el.append(detail(u));
+  if(open.has("ops:"+m.name))el.append(ops(m));return el}
 function fact(n,small,l){const f=$("div","fact"),v=$("div","n",n);if(small)v.append($("small",null," "+small));f.append(v,$("div","l",l));return f}
 function filters(d){const all=allLabels();if(pick&&pick!=="-"&&!all.includes(pick))pick="";
   const f=document.getElementById("filters");if(!all.length){f.replaceChildren();return}
   const mk=(text,val)=>{const b=$("button","chip",text);b.setAttribute("aria-pressed",String(pick===val));
     b.onclick=()=>{pick=val;localStorage.setItem("label",val);render(last)};return b};
   f.replaceChildren(mk("All",""),...all.map(l=>mk(l,l)),mk("Unlabelled","-"))}
-function render(d){last=d;filters(d);
+function render(d){const a=document.activeElement,key=a&&a.dataset?a.dataset.key:null,sel=key&&a.selectionStart!=null?[a.selectionStart,a.selectionEnd]:null;
+  const scrolls=[...document.querySelectorAll("pre.out")].map(e=>[e,e.scrollTop,e.scrollLeft]);
+  draw(d);scrolls.forEach(([e,t,l])=>{if(e.isConnected){e.scrollTop=t;e.scrollLeft=l}});
+  if(key){const n=document.querySelector('[data-key="'+CSS.escape(key)+'"]');if(n&&n!==document.activeElement){n.focus({preventScroll:true});if(sel)try{n.setSelectionRange(sel[0],sel[1])}catch(e){}}}}
+function draw(d){last=d;filters(d);
   const ms=d.machines.filter(m=>!pick||(pick==="-"?!(m.labels||[]).length:(m.labels||[]).includes(pick)))
     .sort((a,b)=>(b.online-a.online)||a.name.localeCompare(b.name,undefined,{numeric:true}));
+  shown=ms;chrome(d);
   const on=ms.filter(m=>m.online);let gt=0,gb_=0,gh=0,vu=0,vt=0;const attn=[];
   ms.forEach(m=>{const u=m.metrics;if(!m.online){attn.push(m.name+" offline");return}
     if(u){(u.gpus||[]).forEach(x=>{gt++;const st=gstate(x);if(st==="b")gb_++;else if(st==="h")gh++;vu+=x.mem_used_mb||0;vt+=x.mem_total_mb||0});
@@ -217,7 +346,8 @@ function render(d){last=d;filters(d);
   else{const head=$("div","head");["Machine","GPUs","CPU","Memory","Disk"].forEach(t=>head.append($("span",null,t)));
     board.replaceChildren(head,...ms.map(m=>machine(m,d.update_cmd)))}
   document.getElementById("stamp").textContent="updated "+new Date().toLocaleTimeString()}
-async function tick(){if(editing)return;try{const r=await fetch("/dash/data",{cache:"no-store"});
+addEventListener("compositionstart",()=>{composing=true});addEventListener("compositionend",()=>{composing=false});
+async function tick(force){if(editing||(composing&&!force))return;try{const r=await fetch("/dash/data",{cache:"no-store"});
   if(r.status===401){document.getElementById("stamp").textContent="signed out — send .dash to your bot";return}
   const d=await r.json();if(!editing)render(d)}catch(e){document.getElementById("stamp").textContent="cannot reach the hub; retrying"}}
 tick();setInterval(tick,10000);

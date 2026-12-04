@@ -85,7 +85,7 @@ async def _run(cfg: HubConfig, claude: str) -> None:
         host, _, port = cfg.listen.rpartition(":")
         phost, _, pport = (os.environ.get("ONECMD_PROXY_LISTEN", "127.0.0.1:8788")).rpartition(":")
         app = create_app(registry, cfg.public_url, on_joined=hub.on_machine_joined,
-                         broker=broker, tunnels=tunnels,
+                         broker=broker, tunnels=tunnels, hub=hub,
                          proxy_host=phost or "127.0.0.1", proxy_port=int(pport))
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=int(port),
                                                log_level="warning", access_log=False))

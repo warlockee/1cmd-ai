@@ -631,7 +631,7 @@ def live_hub(tmp_path):
     hub.bind(conn)
     store.set("hub.chat_id", "1")
     server = uvicorn.Server(uvicorn.Config(
-        create_app(reg, url, on_joined=hub.on_machine_joined, broker=broker, poll_hold=2.0,
+        create_app(reg, url, on_joined=hub.on_machine_joined, broker=broker, poll_hold=2.0, hub=hub,
                    tunnels=tunnels, proxy_host="127.0.0.1", proxy_port=pport),
         host="127.0.0.1", port=port, log_level="error"))
     thread = threading.Thread(target=lambda: asyncio.run(server.serve()), daemon=True)
@@ -1811,3 +1811,115 @@ async def test_rejoin_is_announced_as_the_same_machine(live_hub, tmp_path):
     assert "already known" not in outs[0] and "already known to the hub" in outs[1]
     assert _wait(lambda: any("joined again (same machine" in t for _, t in conn.sent))
     assert len(reg.list()) == 1
+
+
+async def test_dashboard_actions_end_to_end(live_hub, tmp_path):
+    """Run a command and a fixed check, rename, switch commands off, add and remove: all from the browser API."""
+    import asyncio, json
+    hub, conn, reg, url = live_hub
+    get = lambda *a, **k: asyncio.to_thread(_http, *a, **k)
+    await hub.on_message(conn, "1", "1", ".dash")
+    link = conn.sent[-1][1].split("\n")[0]
+    sid = (await get(link, method="POST", data=b""))[2]["Set-Cookie"].split(";")[0]
+    ok = {"Cookie": sid, "Content-Type": "application/json", "X-1cmd": "1"}
+
+    async def post(path, body, headers=ok):
+        status, raw, _ = await get(url + path, method="POST", data=json.dumps(body).encode(), headers=headers)
+        return status, json.loads(raw)
+
+    async def finished(job):
+        for _ in range(100):
+            d = json.loads((await get(url + "/dash/run/" + job, headers={"Cookie": sid}))[1])
+            if d["done"]:
+                return d["results"]
+            await asyncio.sleep(0.2)
+        raise AssertionError("run did not finish")
+
+    # Add a machine with a line the dashboard hands out.
+    status, d = await post("/dash/join", {"kind": "once"})
+    assert status == 200 and d["line"].startswith(f"curl -fsSL {url}/j/") and d["minutes"] == 15
+    proc, _ = await asyncio.to_thread(_join_machine, url, d["line"], tmp_path / "m1")
+    try:
+        name = reg.list()[0].name
+        mid = reg.list()[0].id
+        assert await asyncio.to_thread(_wait, lambda: hub._broker.listening(mid), 15)
+        data = json.loads((await get(url + "/dash/data", headers={"Cookie": sid}))[1])
+        assert data["actions"] and ["gpu", "Who is on the GPUs"] in data["checks"]
+
+        # A free-form command: output comes back, and the owner is told in Telegram.
+        n = len(conn.sent)
+        status, d = await post("/dash/run", {"names": [name, "ghost"], "command": "echo hi-$((6*7)); exit 3"})
+        assert status == 200 and d["skipped"] == ["ghost: no such machine"]
+        (res,) = await finished(d["job"])
+        assert (res["name"], res["exit"]) == (name, 3) and "hi-42" in res["output"]
+        assert any("Dashboard ran on " + name in t and "echo hi-" in t for _, t in conn.sent[n:])
+
+        # A fixed check: the browser names it, the hub holds the command; no Telegram note.
+        n = len(conn.sent)
+        status, d = await post("/dash/run", {"names": [name], "check": "load"})
+        (res,) = await finished(d["job"])
+        assert res["exit"] == 0 and "load average" in res["output"] and len(conn.sent) == n
+        assert (await post("/dash/run", {"names": [name], "check": "rm -rf"}))[0] == 400
+        assert (await post("/dash/run", {"names": [name], "command": " "}))[0] == 400
+        assert (await post("/dash/run", {"names": [name], "command": "x", "timeout": 9999}))[0] == 400
+        assert (await get(url + "/dash/run/nope", headers={"Cookie": sid}))[0] == 404
+        assert (await get(url + "/dash/run/" + d["job"]))[0] == 401
+
+        # Rename; commands off means nothing runs; on again.
+        status, d = await post("/dash/machine", {"name": name, "action": "rename", "value": "Box-1"})
+        assert status == 200 and d["name"] == "box-1" and reg.list()[0].name == "box-1"
+        status, d = await post("/dash/machine", {"name": "box-1", "action": "rename", "value": "no spaces"})
+        assert status == 400 and d["error"]
+        assert (await post("/dash/machine", {"name": "box-1", "action": "exec", "value": False}))[0] == 200
+        status, d = await post("/dash/run", {"names": ["box-1"], "command": "echo no"})
+        assert d["job"] is None and "commands are off" in d["skipped"][0]
+        assert (await post("/dash/machine", {"name": "box-1", "action": "exec", "value": True}))[0] == 200
+        assert reg.list()[0].exec_ok
+
+        # The reusable line: shown, replaced, turned off.
+        status, d = await post("/dash/join", {"kind": "invite"})
+        first = d["line"]
+        assert first and (await post("/dash/join", {"kind": "invite"}))[1]["line"] == first
+        assert (await post("/dash/join", {"kind": "invite_reset"}))[1]["line"] != first
+        assert (await post("/dash/join", {"kind": "invite_off"}))[1]["line"] is None and reg.invite_key() is None
+
+        # Every action needs the signed-in browser and cannot be sent by another site.
+        for path, body in (("/dash/run", {"names": ["box-1"], "command": "id"}),
+                           ("/dash/machine", {"name": "box-1", "action": "forget"}),
+                           ("/dash/join", {"kind": "once"}), ("/dash/decide", {"name": "box-1", "approve": True})):
+            assert (await post(path, body, {k: v for k, v in ok.items() if k != "Cookie"}))[0] == 401
+            assert (await post(path, body, {k: v for k, v in ok.items() if k != "X-1cmd"}))[0] == 403
+            assert (await post(path, body, dict(ok, Origin="https://evil.example")))[0] == 403
+        assert len(reg.list()) == 1
+
+        # Remove: gone, and the owner is told.
+        assert (await post("/dash/machine", {"name": "box-1", "action": "forget"}))[0] == 200
+        assert reg.list() == [] and "box-1 was removed" in conn.sent[-1][1]
+        assert (await post("/dash/machine", {"name": "box-1", "action": "forget"}))[0] == 404
+    finally:
+        proc.kill()
+
+
+async def test_dashboard_approves_a_waiting_machine(tmp_path):
+    from onecmd.hub.web import create_app as mk
+    from starlette.testclient import TestClient
+    reg = Registry(str(tmp_path / "m.sqlite"), invite_approval=True)
+    store = Store(str(tmp_path / "s.sqlite"))
+    from onecmd.hub.jobs import Broker
+    broker = Broker()
+    hub = Hub(store, Supervisor((), "claude", store), "claude", owner_id=1, registry=reg,
+              public_url="http://testserver", broker=broker)
+    c = TestClient(mk(reg, "http://testserver", broker=broker, hub=hub), follow_redirects=False)
+    waiting, _ = reg.join(reg.reset_invite(), INV)
+    assert not waiting.approved
+    c.post("/dash/login/" + reg.new_dash_token())
+    h = {"X-1cmd": "1"}
+    d = c.get("/dash/data").json()
+    assert d["waiting"][0]["name"] == waiting.name and d["machines"] == []
+    assert c.post("/dash/decide", json={"name": waiting.name, "approve": True}, headers=h).json()["message"].endswith("is in.")
+    assert [m.name for m in reg.list()] == [waiting.name] and c.get("/dash/data").json()["waiting"] == []
+    # Without the bot behind it, the page offers no actions and the hub refuses them.
+    bare = TestClient(mk(reg, "http://testserver"), follow_redirects=False)
+    bare.post("/dash/login/" + reg.new_dash_token())
+    assert bare.get("/dash/data").json()["actions"] is False
+    assert bare.post("/dash/join", json={"kind": "once"}, headers=h).status_code == 503
