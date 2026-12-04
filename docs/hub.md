@@ -105,7 +105,8 @@ bot) can run commands on every machine. Protect both accordingly.
 
 ### ssh into a machine
 
-On the hub host, `1cmd ssh <machine>` opens an SSH session to any machine,
+On the hub host, `1cmd ssh <machine>` opens an SSH session to any machine (as
+the user its agent runs as, unless you write `user@machine`; `1cmd ls` lists them),
 including ones behind NAT or a VPN, with no inbound port on the machine: it
 tunnels over the agent's own outbound connection to the hub. `1cmd connect
 <machine>` is the raw ProxyCommand it uses; put it in `~/.ssh/config` to use

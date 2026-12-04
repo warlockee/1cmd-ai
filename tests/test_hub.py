@@ -1324,3 +1324,18 @@ async def test_ssh_tunnel_end_to_end(live_hub, tmp_path):
         proc.terminate()
         proc.wait(10)
         svc.close()
+
+
+def test_cli_ssh_fills_in_the_agent_user(tmp_path, monkeypatch):
+    from onecmd.hub import cli
+    home = tmp_path / "h"
+    (home / ".1cmd").mkdir(parents=True)
+    reg = Registry(str(home / ".1cmd" / "machines.sqlite"))
+    reg.join(reg.new_token(), dict(INV, user="shanhai"))
+    monkeypatch.setenv("HOME", str(home))
+    calls = []
+    monkeypatch.setattr(cli.os, "execvp", lambda f, a: calls.append(a))
+    cli.main(["ssh", "gpu-box", "uptime"])
+    cli.main(["ssh", "root@m-gpu-box"])
+    assert calls == [["ssh", "shanhai@m-gpu-box", "uptime"], ["ssh", "root@m-gpu-box"]]
+    assert cli.main(["ssh", "nope"]) == 1

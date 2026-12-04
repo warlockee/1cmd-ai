@@ -1,8 +1,10 @@
 """`1cmd` on the hub host: ssh to machines through the hub's local proxy.
 
   1cmd connect <machine> [port]   raw bridge on stdio (ssh ProxyCommand)
-  1cmd ssh <machine> [ssh args]   ssh to a machine (sets the ProxyCommand)
-  1cmd ls                         list machines the hub knows
+  1cmd ssh [user@]<machine> [ssh args]
+                                  ssh to a machine; the user defaults to the
+                                  one its agent runs as
+  1cmd ls                         list machines, their login user and state
 
 connect speaks to 127.0.0.1 only; it carries no credentials. ssh still
 authenticates with your own keys against the machine's sshd.
@@ -53,17 +55,38 @@ def connect(name: str, port: int = 22) -> int:
     return 0
 
 
+def _machines():
+    from onecmd.hub.machines import Registry
+    db = os.path.join(os.path.expanduser("~"), ".1cmd", "machines.sqlite")
+    if not os.path.exists(db):
+        return []
+    return Registry(db).list()
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "connect" and len(argv) >= 2:
         return connect(argv[1], int(argv[2]) if len(argv) > 2 else 22)
     if argv and argv[0] == "ssh" and len(argv) >= 2:
-        self = os.path.abspath(sys.argv[0])
-        proxy = f"{self} connect %h"
-        os.execvp("ssh", ["ssh", "-o", f"ProxyCommand={proxy}",
-                          "-o", "StrictHostKeyChecking=accept-new", *argv[1:]])
+        target, rest = argv[1], argv[2:]
+        user, _, name = target.rpartition("@")
+        name = name[2:] if name.startswith("m-") else name
+        if not user:
+            m = next((m for m in _machines() if m.name == name), None)
+            if m is None:
+                sys.stderr.write(f"1cmd: no machine named {name!r} (see: 1cmd ls)\n")
+                return 1
+            user = m.inventory.get("user") or ""
+        # Host m-* in ~/.ssh/config supplies the ProxyCommand and the fleet key.
+        dest = f"{user}@m-{name}" if user else f"m-{name}"
+        os.execvp("ssh", ["ssh", dest, *rest])
     if argv and argv[0] == "ls":
-        print("Run .machines in Telegram for the list.")
+        import time
+        now = time.time()
+        for m in _machines():
+            state = "online" if m.online(now) else "offline"
+            print(f"{m.name:<20} {m.inventory.get('user') or '?':<10} {state}"
+                  + ("  (access off)" if not m.exec_ok else ""))
         return 0
     sys.stderr.write(__doc__.strip() + "\n")
     return 2
