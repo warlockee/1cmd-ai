@@ -45,10 +45,16 @@ fi
 
 PY=""
 for cand in python3.13 python3.12 python3.11 python3; do
-  if have "$cand" && "$cand" -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-    PY="$cand"; break
+  p="$(command -v "$cand" 2>/dev/null || true)"
+  case "$p" in ""|"$VENV"/*) continue ;; esac      # never the hub's own environment
+  if "$p" -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    PY="$p"; break
   fi
 done
+# An environment made by uv has no pip: keep using uv for it.
+if [ -x "$VENV/bin/python" ] && ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+  PY=""
+fi
 
 # -- install -------------------------------------------------------------------
 
