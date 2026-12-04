@@ -59,12 +59,15 @@ if [ -n "$PY" ]; then
   [ -x "$VENV/bin/python" ] || "$PY" -m venv "$VENV"
   "$VENV/bin/python" -m pip install --quiet --upgrade pip
   "$VENV/bin/python" -m pip install --quiet --upgrade "$SRC"
+  # Same version number on a branch still means new code: always replace the package itself.
+  "$VENV/bin/python" -m pip install --quiet --no-cache-dir --force-reinstall --no-deps "$SRC"
 else
   # No Python 3.11+ on this machine: let uv bring its own.
   have uv || [ -x "$HOME/.local/bin/uv" ] || { say "Installing uv (for a private Python)"; curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null; }
   UV="$(command -v uv || echo "$HOME/.local/bin/uv")"
   [ -x "$VENV/bin/python" ] || "$UV" venv --quiet --python 3.12 "$VENV"
   "$UV" pip install --quiet --python "$VENV/bin/python" --upgrade "$SRC"
+  "$UV" pip install --quiet --python "$VENV/bin/python" --refresh --reinstall --no-deps "$SRC"
 fi
 HUB="$VENV/bin/1cmd-hub"
 [ -x "$HUB" ] || die "install failed: $HUB is missing"
