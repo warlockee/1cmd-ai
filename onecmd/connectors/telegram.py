@@ -125,16 +125,27 @@ class TelegramConnector(Connector):
             self._app.add_handler(CallbackQueryHandler(_on_callback))
 
         logger.info("Starting Telegram long-polling...")
-        self._app.run_polling(
+        # Async lifecycle (not run_polling, which needs to own the event loop
+        # and so fails when called from inside a running one).
+        self._stopped = asyncio.Event()
+        await self._app.initialize()
+        await self._app.start()
+        await self._app.updater.start_polling(
             allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY],
             drop_pending_updates=True,
         )
+        try:
+            await self._stopped.wait()
+        finally:
+            await self._app.updater.stop()
+            await self._app.stop()
+            await self._app.shutdown()
         logger.info("Telegram polling stopped.")
 
     async def stop(self) -> None:
-        if self._app:
-            await self._app.stop()
-            await self._app.shutdown()
+        stopped = getattr(self, "_stopped", None)
+        if stopped is not None:
+            stopped.set()
 
     async def send_message(self, chat_id: str, text: str, **kwargs: Any) -> str:
         """Send a message.  Returns the last sent message ID as string.
@@ -148,6 +159,11 @@ class TelegramConnector(Connector):
             raise RuntimeError("Connector not started")
         parse_mode = kwargs.get("parse_mode", "HTML")
         reply_markup = kwargs.get("reply_markup")
+        buttons = kwargs.get("buttons")      # [(label, callback_data), ...] -> one row
+        if buttons and reply_markup is None:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+            reply_markup = InlineKeyboardMarkup(
+                [[InlineKeyboardButton(label, callback_data=data) for label, data in buttons]])
         chunks = _split(text)
         last_id = ""
         for i, chunk in enumerate(chunks):

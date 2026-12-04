@@ -23,6 +23,8 @@ import threading
 import time
 from typing import Callable, Protocol
 
+from onecmd.terminal.stable import has_pending_command, wait_stable
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_STABLE_SECONDS: float = 5.0
@@ -43,36 +45,10 @@ def _wait_stable(
     max_wait: float = MAX_STABILITY_WAIT,
     baseline: str | None = None,
 ) -> str:
-    """Wait until terminal output stops changing.  Returns final output.
-
-    If *baseline* is provided, output must first differ from it before
-    stability timing begins (prevents premature "stable" on laggy terminals).
-    """
-    start = time.time()
-    prev_output: str | None = None
-    last_change = start
-    saw_change = baseline is None
-
-    while True:
-        if cancel_event and cancel_event.is_set():
-            return backend.capture(terminal_id) or ""
-        if time.time() - start > max_wait:
-            return backend.capture(terminal_id) or ""
-        output = backend.capture(terminal_id) or ""
-        if not saw_change:
-            if output != baseline:
-                saw_change = True
-                last_change = time.time()
-                prev_output = output
-        elif output != prev_output:
-            last_change = time.time()
-            prev_output = output
-        elif time.time() - last_change >= stable_seconds:
-            return output
-        if cancel_event:
-            cancel_event.wait(STABILITY_POLL)
-        else:
-            time.sleep(STABILITY_POLL)
+    """See onecmd.terminal.stable.wait_stable."""
+    return wait_stable(backend, terminal_id, stable_seconds=stable_seconds,
+                       cancel_event=cancel_event, max_wait=max_wait,
+                       baseline=baseline)
 
 
 def _output_diff_ratio(before: str, after: str) -> float:
@@ -92,17 +68,7 @@ def _output_diff_ratio(before: str, after: str) -> float:
     return 1.0 - (matches / mx)
 
 
-def _has_pending_command(baseline: str, output: str) -> bool:
-    """Detect keys typed at a prompt but not submitted (no Enter)."""
-    base_lines = baseline.rstrip("\n").split("\n")
-    out_lines = output.rstrip("\n").split("\n")
-    if not base_lines or not out_lines:
-        return False
-    if len(base_lines) == len(out_lines):
-        bl, ol = base_lines[-1].rstrip(), out_lines[-1].rstrip()
-        if len(ol) > len(bl) and ol.startswith(bl):
-            return True
-    return False
+_has_pending_command = has_pending_command
 
 
 class TerminalQueue:

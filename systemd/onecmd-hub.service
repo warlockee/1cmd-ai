@@ -1,0 +1,20 @@
+# User service for the 1cmd hub.
+#   mkdir -p ~/.config/systemd/user && cp systemd/onecmd-hub.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now onecmd-hub
+#   sudo loginctl enable-linger $USER      # keep it running when you are logged out
+# Adjust ExecStart to where the virtualenv lives.
+[Unit]
+Description=1cmd hub (Claude Remote Control keep-alive + Telegram login relay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/1cmd-ai/.venv/bin/1cmd-hub run
+Restart=always
+RestartSec=10
+# Remote Control sessions live in tmux, outside this unit's lifetime on
+# purpose: restarting the hub must not drop conversations on the phone.
+KillMode=process
+
+[Install]
+WantedBy=default.target

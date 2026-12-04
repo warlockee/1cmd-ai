@@ -1,0 +1,835 @@
+"""Tests for onecmd.hub (phase 1: login relay + Remote Control keep-alive)."""
+from __future__ import annotations
+
+import json
+import shutil
+import stat
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from onecmd.hub import claude_cli, login, tmuxctl
+from onecmd.hub.bot import Hub, format_auth
+from onecmd.hub.config import ConfigError, SessionSpec, parse
+from onecmd.hub.login import LoginRelay, find_login_url, last_error_line
+from onecmd.hub.rc import Supervisor, tmux_name
+from onecmd.store import Store
+
+NOW = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+needs_tmux = pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not installed")
+
+LOGIN_SCREEN = """Opening browser to sign in…
+If the browser didn't open, visit:
+https://claude.ai/oauth/authorize?code=true&client_id=abc&state=xyz
+Paste code here if prompted >"""
+
+
+def _status(**kw):
+    base = dict(ok=True, logged_in=True, method="claude.ai", email="a@b.c",
+                expires_at=NOW + timedelta(days=5))
+    base.update(kw)
+    return claude_cli.AuthStatus(**base)
+
+
+# -- pure logic -------------------------------------------------------------
+
+def test_parse_auth_status_logged_in():
+    st = claude_cli.parse_auth_status(json.dumps({
+        "loggedIn": True, "authMethod": "claude.ai", "email": "a@b.c",
+        "loginExpiresAt": "2026-12-28T07:33:25.123Z"}))
+    assert st.ok and st.remote_control_capable
+    assert st.expires_at == datetime(2026, 12, 28, 7, 33, 25, 123000, tzinfo=timezone.utc)
+
+
+def test_parse_auth_status_api_key_is_not_rc_capable():
+    st = claude_cli.parse_auth_status('{"loggedIn": true, "authMethod": "api_key"}')
+    assert st.ok and st.logged_in and not st.remote_control_capable
+
+
+def test_parse_auth_status_garbage():
+    assert not claude_cli.parse_auth_status("not json").ok
+    assert not claude_cli.parse_auth_status("[1]").ok
+
+
+def test_find_login_url_and_error_line():
+    assert find_login_url(LOGIN_SCREEN) == \
+        "https://claude.ai/oauth/authorize?code=true&client_id=abc&state=xyz"
+    assert find_login_url("see https://example.com/docs") is None
+    rejected = LOGIN_SCREEN + " bad\nThat doesn't look like the full code.\nPaste code here if prompted >"
+    assert last_error_line(rejected) == "That doesn't look like the full code."
+
+
+def test_format_auth_states():
+    assert "4d 23h left" in format_auth(_status(), NOW + timedelta(minutes=30))
+    assert ".login" in format_auth(_status(logged_in=False), NOW)
+    assert "expired" in format_auth(_status(expires_at=NOW - timedelta(hours=1)), NOW)
+    assert "needs a claude.ai sign-in" in format_auth(_status(method="api_key"), NOW)
+
+
+def test_config_parse(tmp_path):
+    cfg = parse({"telegram": {"token": "t"}, "owner_id": 7,
+                 "session": [{"name": "face", "dir": str(tmp_path), "permission_mode": "plan"}]},
+                env={})
+    assert cfg.token == "t" and cfg.owner_id == 7
+    assert cfg.sessions == (SessionSpec("face", str(tmp_path), "plan"),)
+    assert parse({}, env={"ONECMD_TELEGRAM_TOKEN": "e"}).token == "e"
+
+
+@pytest.mark.parametrize("session", [
+    {"name": "Bad Name", "dir": "/tmp"},
+    {"name": "login", "dir": "/tmp"},
+    {"name": "a", "dir": "/definitely/not/here"},
+    {"name": "a", "dir": "/tmp", "permission_mode": "yolo"},
+    {"name": "a; rm -rf /", "dir": "/tmp"},
+])
+def test_config_rejects(session):
+    with pytest.raises(ConfigError):
+        parse({"session": [session]}, env={})
+
+
+def test_config_rejects_duplicate(tmp_path):
+    s = {"name": "a", "dir": str(tmp_path)}
+    with pytest.raises(ConfigError):
+        parse({"session": [s, s]}, env={})
+
+
+def test_tmuxctl_rejects_bad_names():
+    for bad in ("", "a b", "x;y", "../x", "A"):
+        with pytest.raises(ValueError):
+            tmuxctl.capture(bad)
+
+
+# -- auth notices -----------------------------------------------------------
+
+def _hub(tmp_path, **kw):
+    store = Store(str(tmp_path / "s.sqlite"))
+    return Hub(store, Supervisor((), "claude", store), "claude", **kw), store
+
+
+def test_auth_notice_warns_once_per_expiry(tmp_path):
+    hub, _ = _hub(tmp_path)
+    assert hub.auth_notice(_status(), NOW) is None                       # 5 days left
+    soon = _status(expires_at=NOW + timedelta(hours=20))
+    assert "expires in 20h" in hub.auth_notice(soon, NOW)
+    assert hub.auth_notice(soon, NOW) is None                            # not repeated
+    renewed = _status(expires_at=NOW + timedelta(days=7, hours=20))
+    assert hub.auth_notice(renewed, NOW) is None
+    assert hub.auth_notice(renewed, NOW + timedelta(days=7)) is not None  # next cycle warns again
+
+
+def test_auth_notice_logged_out_once_then_resets(tmp_path):
+    hub, _ = _hub(tmp_path)
+    out = _status(logged_in=False)
+    assert "signed out" in hub.auth_notice(out, NOW)
+    assert hub.auth_notice(out, NOW) is None
+    assert hub.auth_notice(_status(), NOW) is None
+    assert "signed out" in hub.auth_notice(out, NOW)
+    assert hub.auth_notice(claude_cli.AuthStatus(ok=False, error="x"), NOW) is None
+
+
+# -- chat commands ----------------------------------------------------------
+
+class FakeConnector:
+    def __init__(self):
+        self.sent, self.deleted = [], []
+
+    async def send_message(self, chat_id, text, **kw):
+        self.sent.append((chat_id, text))
+        return "1"
+
+    async def delete_message(self, chat_id, message_id):
+        self.deleted.append(message_id)
+
+
+async def test_only_owner_is_answered(tmp_path):
+    hub, store = _hub(tmp_path, owner_id=42)
+    c = FakeConnector()
+    await hub.on_message(c, "99", "99", ".help")
+    assert c.sent == []
+    await hub.on_message(c, "42", "42", ".help")
+    assert len(c.sent) == 1 and ".login" in c.sent[0][1]
+    assert store.get("hub.chat_id") == "42"
+
+
+async def test_first_user_becomes_owner_and_unknown_command(tmp_path):
+    hub, _ = _hub(tmp_path)
+    c = FakeConnector()
+    await hub.on_message(c, "5", "5", "/start")
+    assert "owner" in c.sent[0][1]
+    await hub.on_message(c, "6", "6", ".help")
+    assert len(c.sent) == 1
+    await hub.on_message(c, "5", "5", "hello")
+    assert "Unknown command" in c.sent[-1][1]
+    await hub.on_message(c, "5", "5", ".restart nope")
+    assert "Unknown session" in c.sent[-1][1]
+
+
+# -- against real tmux, with a stand-in for the claude CLI --------------------
+
+FAKE_CLAUDE = r'''#!/bin/bash
+D="$(cd "$(dirname "$0")" && pwd)"
+case "$1 $2" in
+  "auth status") cat "$D/status.json"; exit 0 ;;
+  "auth login")
+    echo "Opening browser to sign in…"
+    echo "If the browser didn't open, visit:"
+    echo "https://claude.ai/oauth/authorize?code=true&client_id=abc&scope=user%3Ainference&state=0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    while true; do
+      printf "Paste code here if prompted > "
+      read -r code
+      if [ "$code" = "goodcode#state1234" ]; then
+        printf '{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "2027-01-01T00:00:00Z"}' > "$D/status.json"
+        echo "Login successful."; exit 0
+      fi
+      echo "That doesn't look like the full code. Copy all of it, including the # in the middle."
+    done ;;
+esac
+if [ "$1" = "remote-control" ]; then
+  echo "$@" >> "$D/rc_calls"
+  env > "$D/rc_env"
+  [ -e "$D/rc_fail" ] && { echo "Workspace not trusted"; exit 1; }
+  case " $* " in *" --continue "*) [ -e "$D/can_continue" ] || { echo "No session recorded here"; exit 1; } ;; esac
+  if [ -e "$D/ask_trust" ]; then printf "Trust $PWD? [y/N] "; read -r a; echo "$a" > "$D/trust_answer"; [ "$a" = y ] || exit 1; fi
+  if [ -e "$D/ask_enable" ]; then printf "Enable Remote Control? (y/n) "; read -r a; echo "$a" > "$D/enable_answer"; fi
+  echo "Remote Control active"; exec sleep 600
+fi
+exit 2
+'''
+
+
+@pytest.fixture
+def fake(tmp_path, monkeypatch):
+    path = tmp_path / "claude"
+    path.write_text(FAKE_CLAUDE)
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    (tmp_path / "status.json").write_text('{"loggedIn": false}')
+    # Unique tmux names so parallel/aborted runs never touch real hub sessions.
+    monkeypatch.setattr(tmuxctl, "PREFIX", f"1cmdtest-{uuid.uuid4().hex[:6]}-")
+    yield tmp_path
+    for name in ("login", "rc-a", "rc-b"):
+        tmuxctl.kill(name)
+
+
+def _wait(cond, timeout=8.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+@needs_tmux
+def test_login_relay_end_to_end(fake):
+    claude = str(fake / "claude")
+    relay = LoginRelay(claude, result_timeout=15)
+    url = relay.start()
+    assert url.startswith("https://claude.ai/oauth/authorize?") and url.endswith("6789")
+    assert len(url) > 250                         # wrapped on screen, still whole
+    assert relay.awaiting_code
+
+    assert not relay.submit("has space").ok       # never typed into the terminal
+    bad = relay.submit("wrongcode123")
+    assert not bad.ok and "full code" in bad.message
+    assert relay.awaiting_code                    # can try again
+
+    good = relay.submit("goodcode#state1234")
+    assert good.ok
+    assert not relay.awaiting_code
+    assert tmuxctl.state(login.SESSION) is None
+    assert claude_cli.auth_status(claude).remote_control_capable
+
+
+@needs_tmux
+def test_login_relay_reports_when_no_link(fake):
+    (fake / "claude").write_text("#!/bin/bash\necho 'something new'; sleep 30\n")
+    with pytest.raises(login.LoginError, match="something new"):
+        LoginRelay(str(fake / "claude"), url_timeout=3).start()
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def __call__(self):
+        return self.t
+
+
+def _sup(fake, clock, names=("a",), trust=False):
+    store = Store(str(fake / "s.sqlite"))
+    specs = tuple(SessionSpec(n, str(fake), trust=trust) for n in names)
+    return Supervisor(specs, str(fake / "claude"), store, clock=clock), store
+
+
+def _alive(name):
+    st = tmuxctl.state(tmux_name(name))
+    return st is not None and not st.dead
+
+
+@needs_tmux
+def test_supervisor_starts_and_restarts_with_continue(fake, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-not-leak")
+    clock = Clock()
+    sup, _ = _sup(fake, clock, names=("a", "b"))
+    assert sup.tick() == []                               # first start is not news
+    assert _wait(lambda: _alive("a") and _alive("b"))
+    assert _wait(lambda: (fake / "rc_calls").exists())
+    assert "--continue" not in (fake / "rc_calls").read_text()
+    assert _wait(lambda: (fake / "rc_env").exists())
+    assert "ANTHROPIC_API_KEY" not in (fake / "rc_env").read_text()
+    assert [s.state for s in sup.status()] == ["running", "running"]
+
+    clock.t += 600
+    sup.tick()                                            # records last_alive
+    (fake / "can_continue").touch()
+    tmuxctl.kill(tmux_name("a"))                          # simulate a crash
+    clock.t += 60
+    events = sup.tick()
+    assert len(events) == 1 and "a had stopped" in events[0] and "same conversation" in events[0]
+    assert _wait(lambda: _alive("a"))
+    assert (fake / "rc_calls").read_text().splitlines()[-1].endswith("--name a --continue")
+    assert _alive("b")
+
+
+@needs_tmux
+def test_supervisor_falls_back_when_continue_fails(fake):
+    clock = Clock()
+    sup, store = _sup(fake, clock)
+    store.set("rc.last_alive.a", str(clock.t - 60))       # was alive a minute ago
+    sup.tick()                                            # tries --continue; fake refuses
+    assert _wait(lambda: (st := tmuxctl.state(tmux_name("a"))) is not None and st.dead)
+    clock.t += 5
+    assert sup.tick() == []                               # silent fresh start
+    assert _wait(lambda: _alive("a"))
+    calls = (fake / "rc_calls").read_text().splitlines()
+    assert calls[0].endswith("--continue") and not calls[1].endswith("--continue")
+
+
+@needs_tmux
+def test_supervisor_gives_up_then_manual_restart(fake):
+    (fake / "rc_fail").touch()
+    clock = Clock()
+    sup, _ = _sup(fake, clock)
+    events = []
+    for _ in range(6):
+        events += sup.tick()
+        _wait(lambda: (st := tmuxctl.state(tmux_name("a"))) is not None and st.dead)
+        clock.t += 5
+    assert len(events) == 1
+    assert "stopped retrying" in events[0] and "Workspace not trusted" in events[0]
+    assert sup.status()[0].state == "failing"
+    n = len((fake / "rc_calls").read_text().splitlines())
+    sup.tick()
+    assert len((fake / "rc_calls").read_text().splitlines()) == n   # really stopped
+
+    (fake / "rc_fail").unlink()
+    assert sup.restart("a")
+    assert _wait(lambda: _alive("a"))
+    assert sup.status()[0].state == "running"
+
+
+@needs_tmux
+def test_supervisor_answers_enable_prompt(fake):
+    (fake / "ask_enable").touch()
+    sup, _ = _sup(fake, Clock())
+    sup.tick()
+    assert _wait(lambda: "Enable Remote Control?" in tmuxctl.capture(tmux_name("a")))
+    sup.tick()
+    assert _wait(lambda: (fake / "enable_answer").exists())
+    assert (fake / "enable_answer").read_text().strip() == "y"
+    assert _alive("a")
+
+
+@needs_tmux
+def test_supervisor_trust_prompt_reported_once_then_answered_by_user(fake):
+    (fake / "ask_trust").touch()
+    sup, _ = _sup(fake, Clock())
+    sup.tick()
+    assert _wait(lambda: "Trust" in tmuxctl.capture(tmux_name("a")))
+    events = sup.tick()
+    assert len(events) == 1 and "waiting for an answer" in events[0] and ".keys a y" in events[0]
+    assert sup.tick() == []                               # not repeated
+    assert sup.status()[0].state == "waiting"
+    assert not (fake / "trust_answer").exists()           # never answered on its own
+    tmuxctl.send_text(tmux_name("a"), "y")
+    tmuxctl.send_enter(tmux_name("a"))
+    assert _wait(lambda: "Remote Control active" in tmuxctl.capture(tmux_name("a")))
+    assert sup.tick() == [] and sup.status()[0].state == "running"
+
+
+@needs_tmux
+def test_supervisor_trust_prompt_auto_when_configured(fake):
+    (fake / "ask_trust").touch()
+    sup, _ = _sup(fake, Clock(), trust=True)
+    sup.tick()
+    assert _wait(lambda: "Trust" in tmuxctl.capture(tmux_name("a")))
+    assert sup.tick() == []
+    assert _wait(lambda: (fake / "trust_answer").exists())
+    assert (fake / "trust_answer").read_text().strip() == "y"
+
+
+@needs_tmux
+def test_supervisor_adopts_running_session_and_reports_its_crash(fake):
+    clock = Clock()
+    first, store = _sup(fake, clock)
+    first.tick()
+    assert _wait(lambda: _alive("a"))
+    # A new hub process: same store, no memory of having started anything.
+    second = Supervisor((SessionSpec("a", str(fake)),), str(fake / "claude"), store, clock=clock)
+    assert _wait(lambda: (fake / "rc_calls").exists())
+    assert second.tick() == []
+    assert len((fake / "rc_calls").read_text().splitlines()) == 1    # adopted, not restarted
+    tmuxctl.kill(tmux_name("a"))
+    clock.t += 30
+    events = second.tick()
+    assert len(events) == 1 and "had stopped; restarted" in events[0]
+    assert _wait(lambda: _alive("a"))
+
+
+@needs_tmux
+def test_kill_waits_for_process_exit(fake):
+    assert tmuxctl.start("rc-a", ["sleep", "300"])
+    pid = tmuxctl.pane_pid("rc-a")
+    assert pid
+    tmuxctl.kill("rc-a")
+    with pytest.raises(ProcessLookupError):
+        import os
+        os.kill(pid, 0)
+
+
+@needs_tmux
+async def test_chat_login_flow_and_screen_keys(fake):
+    claude = str(fake / "claude")
+    store = Store(str(fake / "s.sqlite"))
+    sup = Supervisor((SessionSpec("a", str(fake)),), claude, store)
+    hub = Hub(store, sup, claude, owner_id=1, relay=LoginRelay(claude, result_timeout=15))
+    c = FakeConnector()
+
+    await hub.on_message(c, "1", "1", ".status")
+    assert "signed out" in c.sent[-1][1] and "a: stopped" in c.sent[-1][1]
+
+    await hub.on_message(c, "1", "1", ".login")
+    assert "https://claude.ai/oauth/authorize?" in c.sent[-1][1]
+
+    await hub.on_message(c, "1", "1", ".screen login")
+    assert "Paste code here" in c.sent[-1][1]
+
+    class Raw:                      # stands in for a telegram Update
+        class effective_message:
+            message_id = 77
+
+    await hub.on_message(c, "1", "1", "wrongcode123", Raw)
+    assert "full code" in c.sent[-1][1] and c.deleted == ["77"]
+
+    await hub.on_message(c, "1", "1", "goodcode#state1234", Raw)
+    assert c.sent[-1][1].startswith("Signed in.") and "Restarted: a" in c.sent[-1][1]
+    assert c.deleted == ["77", "77"]
+    assert _wait(lambda: _alive("a"))
+
+    # After login, a stray message is not mistaken for a code.
+    await hub.on_message(c, "1", "1", "hello")
+    assert "Unknown command" in c.sent[-1][1]
+
+    await hub.on_message(c, "1", "1", ".sessions")
+    assert "a: running" in c.sent[-1][1]
+    await hub.on_message(c, "1", "1", ".keys a")
+    assert "Usage" in c.sent[-1][1]
+
+
+# -- onboarding: pairing code and sessions added from chat --------------------
+
+async def test_pair_code_gates_ownership(tmp_path):
+    hub, store = _hub(tmp_path, pair_code="482913")
+    c = FakeConnector()
+    await hub.on_message(c, "9", "9", "/start")
+    await hub.on_message(c, "9", "9", ".status")
+    await hub.on_message(c, "9", "9", "482914")
+    assert c.sent == [] and store.get("owner_id") is None       # silent, still unclaimed
+    await hub.on_message(c, "5", "5", "482913")
+    assert "owner" in c.sent[0][1] and store.get("owner_id") == "5"
+    await hub.on_message(c, "9", "9", "482913")                 # code is dead once claimed
+    assert len(c.sent) == 1
+
+
+def test_resolve_session_dir(tmp_path):
+    from onecmd.hub.config import resolve_session_dir
+    home = tmp_path / "home"
+    home.mkdir()
+    made = resolve_session_dir("~/apps/face", home=str(home))
+    assert made == str((home / "apps" / "face").resolve()) and (home / "apps" / "face").is_dir()
+    assert resolve_session_dir("apps/face", home=str(home)) == made
+    outside = tmp_path / "elsewhere"
+    with pytest.raises(ConfigError):                            # never created outside home
+        resolve_session_dir(str(outside), home=str(home))
+    assert not outside.exists()
+    with pytest.raises(ConfigError):
+        resolve_session_dir("~/../elsewhere2", home=str(home))
+    outside.mkdir()
+    assert resolve_session_dir(str(outside), home=str(home)) == str(outside.resolve())
+
+
+@needs_tmux
+async def test_add_and_remove_session_from_chat(fake):
+    from onecmd.hub.config import stored_sessions
+    claude = str(fake / "claude")
+    (fake / "ask_trust").touch()
+    store = Store(str(fake / "s.sqlite"))
+    sup = Supervisor((), claude, store)
+    hub = Hub(store, sup, claude, owner_id=1)
+    c = FakeConnector()
+    work = fake / "proj"
+    work.mkdir()
+
+    await hub.on_message(c, "1", "1", ".add Bad! x")
+    assert "Name:" in c.sent[-1][1]
+    await hub.on_message(c, "1", "1", f".add a {fake}/nope/../../../../etc/zzz")
+    assert "Cannot use that folder" in c.sent[-1][1]
+    await hub.on_message(c, "1", "1", f".add a {work}")
+    assert "Starting a" in c.sent[-1][1]
+    assert [s.name for s in stored_sessions(store)] == ["a"]
+    await hub.on_message(c, "1", "1", f".add a {work}")
+    assert "already" in c.sent[-1][1]
+
+    assert _wait(lambda: "Trust" in tmuxctl.capture(tmux_name("a")))
+    events = sup.tick()
+    assert events and ".keys a y" in events[0]
+    await hub.on_message(c, "1", "1", ".keys a y")
+    assert _wait(lambda: "Remote Control active" in tmuxctl.capture(tmux_name("a")))
+
+    # Survives a hub restart: a new supervisor built from the store adopts it.
+    again = Supervisor(stored_sessions(store), claude, store)
+    assert again.tick() == [] and again.status()[0].state == "running"
+
+    await hub.on_message(c, "1", "1", ".remove a")
+    assert "Removed a" in c.sent[-1][1]
+    assert stored_sessions(store) == () and tmuxctl.state(tmux_name("a")) is None
+    assert work.is_dir()
+
+
+# -- machines: join link, agent, registry --------------------------------------
+
+import os
+import socket
+import subprocess
+import sys
+import threading
+
+from onecmd.hub.machines import Registry, clean_name, summarize
+from onecmd.hub.web import AGENT_FILE, create_app, join_script
+
+INV = {"hostname": "GPU-Box.lan", "cpus": 64, "mem_mb": 515000, "docker": "27.1",
+       "gpus": [{"name": "A100", "vram_mb": 81920}, {"name": "A100", "vram_mb": 81920}],
+       "disk_total_gb": 900, "disk_free_gb": 400, "os": "Ubuntu 22.04"}
+
+
+def test_registry_token_is_single_use_and_expires(tmp_path):
+    clock = Clock()
+    reg = Registry(str(tmp_path / "m.sqlite"), clock=clock)
+    t = reg.new_token()
+    assert reg.token_valid(t) and not reg.token_valid("nope")
+    machine, secret = reg.join(t, INV)
+    assert machine.name == "gpu-box"
+    assert reg.join(t, INV) is None and not reg.token_valid(t)      # used
+    assert reg.join("made-up-token-000000", INV) is None
+    t2 = reg.new_token()
+    clock.t += 16 * 60
+    assert not reg.token_valid(t2) and reg.join(t2, INV) is None    # expired
+    t3 = reg.new_token()
+    assert reg.join(t3, INV)[0].name == "gpu-box-2"                  # same hostname, new name
+
+    assert reg.authenticate(f"{machine.id}.{secret}") == machine.id
+    assert reg.authenticate(f"{machine.id}.wrong") is None
+    assert reg.authenticate(f"nobody.{secret}") is None
+    assert reg.authenticate("garbage") is None
+    raw = (tmp_path / "m.sqlite").read_bytes()
+    assert secret.encode() not in raw and t3.encode() not in raw    # only digests on disk
+
+    clock.t += 200
+    assert not reg.list()[0].online(clock.t)
+    reg.heartbeat(machine.id, None)
+    assert reg.list()[0].online(clock.t)
+    assert reg.forget("gpu-box") and not reg.forget("gpu-box")
+    assert reg.authenticate(f"{machine.id}.{secret}") is None
+
+
+def test_clean_name_and_summary():
+    assert clean_name("GPU_Box 1.corp.example.com") == "gpu-box-1"
+    assert clean_name("$(reboot)") == "reboot" and clean_name("") == "machine"
+    s = summarize(INV)
+    assert s.startswith("2× A100 80GB · 64 cpu · 503 GB RAM") and "docker 27.1" in s
+    assert summarize({}).startswith("no GPU")
+
+
+def test_join_script_quotes_its_inputs():
+    script = join_script("https://hub.example.com/", "tok'; rm -rf ~; '")
+    assert "HUB=https://hub.example.com\n" in script
+    assert "TOKEN='tok'\"'\"'; rm -rf ~; '\"'\"''\n" in script
+
+
+@pytest.mark.parametrize("url,ok", [
+    ("https://hub.example.com", True), ("http://localhost:8787", True),
+    ("http://hub.example.com", False), ("ftp://x", False), ("hub.example.com", False)])
+def test_config_public_url(url, ok):
+    if ok:
+        assert parse({"public_url": url + "/"}, env={}).public_url == url
+    else:
+        with pytest.raises(ConfigError):
+            parse({"public_url": url}, env={})
+
+
+async def test_join_command_needs_public_url(tmp_path):
+    hub, _ = _hub(tmp_path, owner_id=1)
+    c = FakeConnector()
+    await hub.on_message(c, "1", "1", ".join")
+    assert "public_url" in c.sent[-1][1]
+    await hub.on_message(c, "1", "1", ".machines")
+    assert "No machines yet" in c.sent[-1][1]
+
+
+def test_machine_notices_offline_and_back(tmp_path):
+    clock = Clock()
+    reg = Registry(str(tmp_path / "m.sqlite"), clock=clock)
+    store = Store(str(tmp_path / "s.sqlite"))
+    hub = Hub(store, Supervisor((), "claude", store), "claude", registry=reg,
+              public_url="https://h.example")
+    m, _ = reg.join(reg.new_token(), INV)
+    assert hub.machine_notices() == []            # first sighting is not news
+    clock.t += 100
+    assert hub.machine_notices() == []            # a missed beat or two is not offline
+    clock.t += 100
+    assert hub.machine_notices() == ["gpu-box went offline (no check-in for 3m)."]
+    assert hub.machine_notices() == []
+    reg.heartbeat(m.id, None)
+    assert hub.machine_notices() == ["gpu-box is back online."]
+
+
+@pytest.fixture
+def live_hub(tmp_path):
+    """A real hub API on a local port, plus a Hub wired to a fake chat."""
+    import asyncio
+    import uvicorn
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    reg = Registry(str(tmp_path / "m.sqlite"))
+    store = Store(str(tmp_path / "s.sqlite"))
+    hub = Hub(store, Supervisor((), "claude", store), "claude", owner_id=1,
+              registry=reg, public_url=url)
+    conn = FakeConnector()
+    hub.bind(conn)
+    store.set("hub.chat_id", "1")
+    server = uvicorn.Server(uvicorn.Config(
+        create_app(reg, url, on_joined=hub.on_machine_joined),
+        host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=lambda: asyncio.run(server.serve()), daemon=True)
+    thread.start()
+    assert _wait(lambda: server.started)
+    yield hub, conn, reg, url
+    server.should_exit = True
+    thread.join(5)
+
+
+async def test_one_line_join_end_to_end(live_hub, tmp_path):
+    """.join in chat -> paste the line on a 'new machine' -> it shows up."""
+    import asyncio
+    hub, conn, reg, url = live_hub
+    await hub.on_message(conn, "1", "1", ".join")
+    line = conn.sent[-1][1].split("<code>")[1].split("</code>")[0]
+    assert line.startswith(f"curl -fsSL {url}/j/") and line.endswith(" | sh")
+
+    home = tmp_path / "newmachine"
+    home.mkdir()
+    env = {"HOME": str(home), "PATH": os.environ["PATH"], "ONECMD_NO_SERVICE": "1"}
+
+    def sh(cmd):
+        return subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True, timeout=60)
+
+    r = await asyncio.to_thread(sh, line)
+    assert r.returncode == 0, r.stderr
+    assert "joined as" in r.stdout
+
+    state = home / ".1cmd" / "agent.json"
+    assert stat.S_IMODE(state.stat().st_mode) == 0o600
+    assert stat.S_IMODE((home / ".1cmd").stat().st_mode) == 0o700
+    machines = reg.list()
+    assert len(machines) == 1 and machines[0].inventory["cpus"] >= 1
+    assert _wait(lambda: any("joined." in t for _, t in conn.sent))     # owner was told
+
+    # The same line a second time is refused and enrols nothing.
+    r2 = await asyncio.to_thread(sh, line)
+    assert r2.returncode != 0 and "expired or was already used" in r2.stderr
+    assert len(reg.list()) == 1
+
+    # The agent checks in with the secret it was given.
+    agent = [sys.executable, str(home / ".1cmd" / "agent.py"), "run", "--once"]
+    before = reg.list()[0].last_seen
+    await asyncio.sleep(0.05)
+    r3 = await asyncio.to_thread(subprocess.run, agent, env=env, capture_output=True, text=True, timeout=60)
+    assert r3.returncode == 0, r3.stderr
+    assert reg.list()[0].last_seen > before
+
+    await hub.on_message(conn, "1", "1", ".machines")
+    assert f"{machines[0].name} — online" in conn.sent[-1][1]
+
+    # Forgotten machines are rejected, and the agent stops for good (exit 0).
+    await hub.on_message(conn, "1", "1", f".forget {machines[0].name}")
+    r4 = await asyncio.to_thread(subprocess.run, [a for a in agent if a != "--once"], env=env,
+                                 capture_output=True, text=True, timeout=60)
+    assert r4.returncode == 0 and "no longer knows this machine" in r4.stderr
+
+
+async def test_api_rejects_bad_requests(live_hub):
+    import asyncio
+    import urllib.error
+    import urllib.request
+    _, _, reg, url = live_hub
+
+    def post(path, body, auth=None):
+        req = urllib.request.Request(url + path, data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        if auth:
+            req.add_header("Authorization", auth)
+        try:
+            return urllib.request.urlopen(req, timeout=10).status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    assert await asyncio.to_thread(post, "/api/join", b'{"token": "x", "inventory": {}}') == 403
+    assert await asyncio.to_thread(post, "/api/join", b'[1]') == 400
+    assert await asyncio.to_thread(post, "/api/join", b'{"token": 5}') == 400
+    assert await asyncio.to_thread(post, "/api/heartbeat", b'{}') == 401
+    assert await asyncio.to_thread(post, "/api/heartbeat", b'{}', "Bearer a.b") == 401
+    assert await asyncio.to_thread(post, "/api/join", b'{"token":"' + b"a" * 70000 + b'"}') == 413
+    assert reg.list() == []
+
+
+def test_agent_is_stdlib_only_and_py38_syntax():
+    import ast
+    tree = ast.parse(AGENT_FILE.read_text(), feature_version=(3, 8))
+    mods = {n.names[0].name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import)}
+    mods |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+    assert mods <= set(sys.stdlib_module_names), mods - set(sys.stdlib_module_names)
+
+
+# -- standing invite: reusable line, owner approves each machine ---------------
+
+def test_registry_invite_makes_pending_machines(tmp_path):
+    from onecmd.hub.machines import MAX_PENDING, PENDING_TTL
+    clock = Clock()
+    reg = Registry(str(tmp_path / "m.sqlite"), clock=clock)
+    assert reg.invite_key() is None and reg.join("x" * 24, INV) is None
+    key = reg.reset_invite()
+    assert reg.link_valid(key) and not reg.link_valid(key + "x")
+    m, secret = reg.join(key, INV, origin="203.0.113.9")
+    assert not m.approved and m.origin == "203.0.113.9"
+    assert reg.list() == [] and [p.name for p in reg.list(pending=True)] == ["gpu-box"]
+    assert reg.authenticate(f"{m.id}.{secret}") == m.id and not reg.is_approved(m.id)
+    assert reg.join(key, INV)[0].name == "gpu-box-2"            # the line is reusable
+    assert reg.approve("gpu-box") and not reg.approve("gpu-box")
+    assert reg.is_approved(m.id) and [x.name for x in reg.list()] == ["gpu-box"]
+
+    for _ in range(MAX_PENDING - 1):
+        assert isinstance(reg.join(key, INV), tuple)
+    assert reg.join(key, INV) == "full"                          # cannot be flooded
+    one_time = reg.new_token()
+    assert reg.join(one_time, INV)[0].approved                   # .join still works when full
+    clock.t += PENDING_TTL + 1
+    assert isinstance(reg.join(key, INV), tuple)                 # stale requests were dropped
+    assert len(reg.list(pending=True)) == 1 and len(reg.list()) == 2
+
+    new = reg.reset_invite()
+    assert reg.join(key, INV) is None and reg.link_valid(new)    # old line is dead
+    reg.disable_invite()
+    assert reg.join(new, INV) is None
+
+
+def test_registry_migrates_old_database(tmp_path):
+    import sqlite3
+    db = str(tmp_path / "m.sqlite")
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE machines(id TEXT PRIMARY KEY, name TEXT UNIQUE, secret_hash TEXT,"
+              " joined_at REAL, last_seen REAL, inventory TEXT)")
+    c.execute("INSERT INTO machines VALUES('a','old','h',1,1,'{}')")
+    c.commit(); c.close()
+    assert [m.name for m in Registry(db).list()] == ["old"]      # existing machines stay approved
+
+
+class ButtonConnector(FakeConnector):
+    def __init__(self):
+        super().__init__()
+        self.buttons, self.answered = [], []
+
+    async def send_message(self, chat_id, text, **kw):
+        self.buttons.append(kw.get("buttons"))
+        return await super().send_message(chat_id, text, **kw)
+
+    async def answer_callback(self, callback_id):
+        self.answered.append(callback_id)
+
+
+async def test_invite_line_then_approve_end_to_end(live_hub, tmp_path):
+    import asyncio
+    hub, _, reg, url = live_hub
+    conn = ButtonConnector()
+    hub.bind(conn)
+    await hub.on_message(conn, "1", "1", ".invite")
+    line = conn.sent[-1][1].split("<code>")[1].split("</code>")[0]
+    await hub.on_message(conn, "1", "1", ".invite")
+    assert line in conn.sent[-1][1]                              # same line every time
+
+    def run_on(home):
+        home.mkdir()
+        env = {"HOME": str(home), "PATH": os.environ["PATH"], "ONECMD_NO_SERVICE": "1"}
+        r = subprocess.run(["sh", "-c", line], env=env, capture_output=True, text=True, timeout=60)
+        return r, env
+
+    r, env = await asyncio.to_thread(run_on, tmp_path / "m1")
+    assert r.returncode == 0 and "waiting for the hub owner to approve" in r.stdout
+    assert reg.list() == []
+    assert _wait(lambda: any("asks to join" in t for _, t in conn.sent))
+    name = reg.list(pending=True)[0].name
+    assert conn.buttons[-1] == [("Approve", f"ok:{name}"), ("Deny", f"no:{name}")]
+    await hub.on_message(conn, "1", "1", ".machines")
+    assert "waiting for your approval" in conn.sent[-1][1]
+
+    # While pending, the machine cannot rewrite what the owner is looking at.
+    import json, urllib.request
+    st = json.loads((tmp_path / "m1" / ".1cmd" / "agent.json").read_text())
+
+    def beat():
+        req = urllib.request.Request(
+            url + "/api/heartbeat", method="POST",
+            data=json.dumps({"inventory": {"hostname": "x", "gpus": [{"name": "H100", "vram_mb": 81920}] * 8}}).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {st['id']}.{st['secret']}"})
+        return json.loads(urllib.request.urlopen(req, timeout=10).read())
+
+    assert (await asyncio.to_thread(beat))["pending"] is True
+    assert reg.list(pending=True)[0].inventory.get("gpus") != [{"name": "H100", "vram_mb": 81920}] * 8
+
+    # A stranger pressing the button changes nothing; the owner's press approves.
+    await hub.on_callback(conn, "9", "9", f"ok:{name}", "cb0")
+    assert reg.list() == [] and conn.answered == []
+    await hub.on_callback(conn, "1", "1", f"ok:{name}", "cb1")
+    assert conn.sent[-1][1] == f"{name} is in." and conn.answered == ["cb1"]
+    assert [m.name for m in reg.list()] == [name]
+    assert (await asyncio.to_thread(beat))["pending"] is False
+
+    # Second machine with the same line, denied: its agent stops for good.
+    r2, env2 = await asyncio.to_thread(run_on, tmp_path / "m2")
+    assert r2.returncode == 0
+    name2 = reg.list(pending=True)[0].name
+    await hub.on_message(conn, "1", "1", f".deny {name2}")
+    assert "Denied" in conn.sent[-1][1] and reg.list(pending=True) == []
+    r3 = await asyncio.to_thread(
+        subprocess.run, [sys.executable, str(tmp_path / "m2" / ".1cmd" / "agent.py"), "run"],
+        env=env2, capture_output=True, text=True, timeout=60)
+    assert r3.returncode == 0 and "no longer knows this machine" in r3.stderr
+
+    await hub.on_message(conn, "1", "1", ".approve nobody")
+    assert "No join request" in conn.sent[-1][1]
+    await hub.on_message(conn, "1", "1", ".invite off")
+    r4, _ = await asyncio.to_thread(run_on, tmp_path / "m3")
+    assert r4.returncode != 0 and reg.list(pending=True) == []

@@ -1,0 +1,484 @@
+"""Hub chat commands and the background monitor.
+
+Transport-agnostic: talks to an onecmd.connectors.base.Connector.  Blocking
+work (tmux, the claude CLI) runs in worker threads.
+
+Commands (owner only):
+  .status            login state + sessions
+  .sessions          sessions only
+  .login             start re-login; the next message is taken as the code
+  .cancel            abandon a login in progress
+  .add <name> <folder>   new Remote Control session in that folder
+  .remove <name>     stop a session added with .add
+  .join              one-line command that adds another machine to this hub
+  .invite [reset|off] reusable join line; machines using it wait for your approval
+  .approve <machine> / .deny <machine>
+  .machines          machines that have joined
+  .forget <machine>  remove a machine
+  .restart <name>    restart one Remote Control session
+  .screen <name>     show what is on that session's screen (also: login)
+  .keys <name> <text>  type text + Enter into it (answer a prompt)
+  .help
+"""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import html
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+from onecmd.auth.owner import OWNER_KEY, check_owner
+from onecmd.hub import claude_cli, config as config_mod, login as login_mod, tmuxctl
+from onecmd.hub.config import ConfigError, SessionSpec
+from onecmd.hub.login import LoginError, LoginRelay
+from onecmd.hub.machines import TOKEN_TTL, Machine, Registry, summarize
+from onecmd.hub.rc import Supervisor, tmux_name
+
+log = logging.getLogger(__name__)
+
+CHAT_KEY = "hub.chat_id"
+WARNED_KEY = "hub.auth.warned_for"
+LOGGED_OUT_KEY = "hub.auth.logged_out_notified"
+WARN_HOURS = 24.0
+RC_INTERVAL = 30.0
+AUTH_INTERVAL = 1800.0
+OFFLINE_AFTER = 180.0     # a machine is reported offline after this long without a check-in
+
+HELP = (
+    "1cmd hub\n"
+    ".status — login and sessions\n"
+    ".sessions — sessions only\n"
+    ".login — sign in to Claude again from here\n"
+    ".cancel — abandon a login in progress\n"
+    ".join — add a machine (gives you one line to paste on it)\n"
+    ".invite — reusable join line (each machine then needs your OK)\n"
+    ".machines — machines in this hub\n"
+    ".forget <machine> — remove a machine\n"
+    ".add <name> <folder> — new session in that folder\n"
+    ".remove <name> — stop and forget a session\n"
+    ".restart <name> — restart a session\n"
+    ".screen <name> — show a session's screen (or: login)\n"
+    ".keys <name> <text> — type text + Enter into it"
+)
+
+
+def _fmt_duration(seconds: float) -> str:
+    seconds = int(max(0, seconds))
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m}m"
+    return f"{m}m"
+
+
+def format_auth(status: claude_cli.AuthStatus, now: datetime | None = None) -> str:
+    if not status.ok:
+        return f"Claude login: unknown ({status.error})"
+    if not status.logged_in:
+        return "Claude login: signed out. Send .login"
+    if status.method != "claude.ai":
+        return (f"Claude login: {status.method or 'unknown method'} — Remote Control "
+                "needs a claude.ai sign-in. Send .login")
+    left = status.hours_left(now)
+    who = f" ({status.email})" if status.email else ""
+    if left is None:
+        return f"Claude login: ok{who}, expiry unknown"
+    if left <= 0:
+        return f"Claude login: expired{who}. Send .login"
+    return f"Claude login: ok{who}, {_fmt_duration(left * 3600)} left"
+
+
+def format_sessions(sup: Supervisor) -> str:
+    rows = sup.status()
+    if not rows:
+        return "No sessions configured."
+    lines = []
+    for s in rows:
+        line = f"{s.name}: {s.state}"
+        if s.state == "running" and s.uptime:
+            line += f", up {_fmt_duration(s.uptime)}"
+        if s.restarts:
+            line += f", {s.restarts} restart(s)"
+        line += f" — {s.dir}"
+        if s.state in ("failing", "exited") and s.last_exit:
+            line += f"\n  {s.last_exit}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+class Hub:
+    def __init__(self, store: Any, supervisor: Supervisor, claude_bin: str,
+                 owner_id: int | None = None, relay: LoginRelay | None = None,
+                 pair_code: str | None = None, registry: Registry | None = None,
+                 public_url: str | None = None) -> None:
+        self._store = store
+        self._sup = supervisor
+        self._claude = claude_bin
+        self._relay = relay or LoginRelay(claude_bin)
+        self._busy = asyncio.Lock()
+        self._pair_code = pair_code
+        self._registry = registry
+        self._public_url = public_url
+        self._connector: Any = None
+        self._was_online: dict[str, bool] = {}
+        if owner_id is not None:
+            store.set(OWNER_KEY, str(owner_id))
+
+    # -- incoming -----------------------------------------------------------
+
+    async def on_message(self, connector: Any, chat_id: str, user_id: str,
+                         text: str, raw: Any = None) -> None:
+        try:
+            uid = int(user_id)
+        except ValueError:
+            return
+        text = (text or "").strip()
+        if self._pair_code and self._store.get(OWNER_KEY) is None:
+            # Unclaimed hub: stay silent unless the message is the pairing code.
+            if not hmac.compare_digest(text.encode(), self._pair_code.encode()):
+                return
+            text = "/start"
+        is_owner, just_registered = check_owner(self._store, uid)
+        if not is_owner:
+            return
+        self._store.set(CHAT_KEY, chat_id)
+        if just_registered:
+            await self._say(connector, chat_id, "You are now the owner of this hub.\n\n"
+                            "Next: .add <name> <folder> to put a Claude session in a folder, "
+                            "then open the Claude app.\n\n" + HELP)
+            if text in ("", "/start"):
+                return
+        if not text:
+            return
+        try:
+            async with self._busy:
+                await self._dispatch(connector, chat_id, text, raw)
+        except Exception as exc:   # never let one message kill the bot
+            log.exception("command failed")
+            await self._say(connector, chat_id, f"Error: {exc}")
+
+    async def _dispatch(self, connector: Any, chat_id: str, text: str, raw: Any) -> None:
+        cmd, _, rest = text.partition(" ")
+        cmd, rest = cmd.lower(), rest.strip()
+
+        if cmd in (".help", "/start", "/help"):
+            await self._say(connector, chat_id, HELP)
+        elif cmd == ".status":
+            status = await asyncio.to_thread(claude_cli.auth_status, self._claude)
+            sessions = await asyncio.to_thread(format_sessions, self._sup)
+            await self._say(connector, chat_id, format_auth(status) + "\n\n" + sessions)
+        elif cmd == ".sessions":
+            await self._say(connector, chat_id, await asyncio.to_thread(format_sessions, self._sup))
+        elif cmd == ".login":
+            await self._login_start(connector, chat_id)
+        elif cmd == ".cancel":
+            await asyncio.to_thread(self._relay.cancel)
+            await self._say(connector, chat_id, "Login cancelled.")
+        elif cmd == ".join":
+            if self._registry is None or not self._public_url:
+                await self._say(connector, chat_id,
+                                "This hub has no public address yet. Set public_url "
+                                "(an https:// address that reaches it) in ~/.1cmd/hub.toml "
+                                "and restart the hub.")
+                return
+            token = self._registry.new_token()
+            line = f"curl -fsSL {self._public_url}/j/{token} | sh"
+            await self._say(connector, chat_id,
+                            "Paste this on the new machine "
+                            f"(works once, for {TOKEN_TTL // 60} minutes):\n\n"
+                            f"<code>{html.escape(line)}</code>\n\n"
+                            "I will tell you here when it has joined.")
+        elif cmd == ".invite":
+            await self._invite(connector, chat_id, rest)
+        elif cmd in (".approve", ".deny"):
+            await self._say(connector, chat_id, self._decide(cmd == ".approve", rest))
+        elif cmd == ".machines":
+            await self._say(connector, chat_id, self._format_machines())
+        elif cmd == ".forget":
+            if self._registry is not None and rest and self._registry.forget(rest):
+                self._was_online.pop(rest, None)
+                await self._say(connector, chat_id,
+                                f"Forgot {rest}. Its agent stops by itself at its next check-in.")
+            else:
+                await self._say(connector, chat_id, f"No machine named {rest!r}. See .machines")
+        elif cmd == ".add":
+            await self._add(connector, chat_id, rest)
+        elif cmd == ".remove":
+            stored = [x for x in config_mod.stored_sessions(self._store) if x.name != rest]
+            if rest not in self._sup.names():
+                await self._say(connector, chat_id, self._unknown(rest))
+            elif len(stored) == len(config_mod.stored_sessions(self._store)):
+                await self._say(connector, chat_id,
+                                f"{rest} comes from hub.toml; remove it there.")
+            else:
+                config_mod.save_sessions(self._store, stored)
+                await asyncio.to_thread(self._sup.remove, rest)
+                await self._say(connector, chat_id, f"Removed {rest}. Its folder is untouched.")
+        elif cmd == ".restart":
+            if rest not in self._sup.names():
+                await self._say(connector, chat_id, self._unknown(rest))
+                return
+            ok = await asyncio.to_thread(self._sup.restart, rest)
+            await self._say(connector, chat_id,
+                            f"Restarting {rest}." if ok else f"Could not start {rest}.")
+        elif cmd == ".screen":
+            target = self._target(rest)
+            if target is None:
+                await self._say(connector, chat_id, self._unknown(rest))
+                return
+            screen = await asyncio.to_thread(tmuxctl.capture, target)
+            tail = "\n".join(screen.splitlines()[-40:]) or "(nothing on screen, or not running)"
+            await self._say(connector, chat_id, f"<pre>{html.escape(tail)}</pre>")
+        elif cmd == ".keys":
+            name, _, keys = rest.partition(" ")
+            target = self._target(name)
+            if target is None or not keys:
+                await self._say(connector, chat_id, "Usage: .keys <name> <text>")
+                return
+            await asyncio.to_thread(tmuxctl.send_text, target, keys)
+            await asyncio.sleep(0.3)
+            await asyncio.to_thread(tmuxctl.send_enter, target)
+            await self._say(connector, chat_id, f"Sent. Check with .screen {name}")
+        elif self._relay.awaiting_code and not cmd.startswith("."):
+            await self._login_code(connector, chat_id, text, raw)
+        else:
+            await self._say(connector, chat_id, "Unknown command. Send .help")
+
+    async def _invite(self, connector: Any, chat_id: str, rest: str) -> None:
+        if self._registry is None or not self._public_url:
+            await self._say(connector, chat_id, "This hub has no public address yet "
+                            "(public_url in ~/.1cmd/hub.toml).")
+            return
+        if rest == "off":
+            self._registry.disable_invite()
+            await self._say(connector, chat_id, "Invite line turned off. Machines already in stay in.")
+            return
+        if rest not in ("", "reset"):
+            await self._say(connector, chat_id, "Usage: .invite | .invite reset | .invite off")
+            return
+        key = self._registry.invite_key()
+        if rest == "reset" or key is None:
+            key = self._registry.reset_invite()
+        line = f"curl -fsSL {self._public_url}/j/{key} | sh"
+        await self._say(connector, chat_id,
+                        "Reusable line for any new machine:\n\n"
+                        f"<code>{html.escape(line)}</code>\n\n"
+                        "A machine that runs it is not in until you approve it here. "
+                        "Anyone who has this line can ask, so .invite reset if it leaks.")
+
+    def _decide(self, approve: bool, name: str) -> str:
+        if self._registry is None or not name:
+            return "Usage: .approve <machine>  or  .deny <machine>"
+        pending = {m.name for m in self._registry.list(pending=True)}
+        if name not in pending:
+            return f"No join request from {name!r}."
+        if approve:
+            self._registry.approve(name)
+            self._was_online[name] = True
+            return f"{name} is in."
+        self._registry.forget(name)
+        return f"Denied {name}. Its agent stops at its next check-in."
+
+    async def on_callback(self, connector: Any, chat_id: str, user_id: str,
+                          data: str, callback_id: str, raw: Any = None) -> None:
+        """Approve / Deny buttons under a join request."""
+        try:
+            uid = int(user_id)
+        except ValueError:
+            return
+        owner = self._store.get(OWNER_KEY)
+        if owner is None or str(uid) != owner:
+            return
+        try:
+            await connector.answer_callback(callback_id)
+        except Exception:
+            pass
+        action, _, name = data.partition(":")
+        if action in ("ok", "no"):
+            await self._say(connector, chat_id, self._decide(action == "ok", name))
+
+    def bind(self, connector: Any) -> None:
+        self._connector = connector
+
+    def _format_machines(self) -> str:
+        machines = self._registry.list() if self._registry else []
+        waiting = self._registry.list(pending=True) if self._registry else []
+        tail = "".join(f"\n{m.name} — waiting for your approval (.approve {m.name})" for m in waiting)
+        if not machines:
+            return ("No machines yet. Send .join to add one." + tail).strip()
+        now = self._registry._clock()
+        lines = []
+        for m in machines:
+            state = "online" if m.online(now) else f"offline, last seen {_fmt_duration(now - m.last_seen)} ago"
+            lines.append(f"{m.name} — {state}\n  {summarize(m.inventory)}")
+        return "\n".join(lines) + tail
+
+    async def on_machine_joined(self, machine: Machine) -> None:
+        chat_id = self._store.get(CHAT_KEY)
+        if not machine.approved:
+            if chat_id and self._connector is not None:
+                await self._connector.send_message(
+                    chat_id,
+                    f"{html.escape(machine.name)} asks to join"
+                    f" (from {html.escape(machine.origin or 'unknown address')}).\n"
+                    f"{html.escape(summarize(machine.inventory))}\n"
+                    "The name and hardware are what the machine says about itself. "
+                    "Approve only if you just ran the invite line there.\n"
+                    f".approve {machine.name}  /  .deny {machine.name}",
+                    buttons=[("Approve", f"ok:{machine.name}"), ("Deny", f"no:{machine.name}")])
+            return
+        self._was_online[machine.name] = True
+        if chat_id and self._connector is not None:
+            await self._say(self._connector, chat_id,
+                            f"{machine.name} joined.\n{summarize(machine.inventory)}")
+
+    def machine_notices(self) -> list[str]:
+        """Messages for machines that went offline or came back since last call."""
+        if self._registry is None:
+            return []
+        now = self._registry._clock()
+        out: list[str] = []
+        for m in self._registry.list():
+            online = now - m.last_seen <= OFFLINE_AFTER
+            before = self._was_online.get(m.name)
+            self._was_online[m.name] = online
+            if before is None or before == online:
+                continue
+            out.append(f"{m.name} is back online." if online else
+                       f"{m.name} went offline (no check-in for {_fmt_duration(now - m.last_seen)}).")
+        return out
+
+    async def _add(self, connector: Any, chat_id: str, rest: str) -> None:
+        name, _, folder = rest.partition(" ")
+        if not name or not folder.strip():
+            await self._say(connector, chat_id, "Usage: .add <name> <folder>   e.g. .add face ~/apps/face")
+            return
+        if not tmuxctl.valid_name(name) or name == "login":
+            await self._say(connector, chat_id, "Name: lowercase letters, digits, - and _ (max 32).")
+            return
+        if name in self._sup.names():
+            await self._say(connector, chat_id, f"There is already a session named {name}.")
+            return
+        try:
+            path = await asyncio.to_thread(config_mod.resolve_session_dir, folder)
+        except (ConfigError, OSError) as exc:
+            await self._say(connector, chat_id, f"Cannot use that folder: {exc}")
+            return
+        spec = SessionSpec(name=name, dir=path)
+        self._sup.add(spec)
+        config_mod.save_sessions(self._store, [*config_mod.stored_sessions(self._store), spec])
+        await asyncio.to_thread(self._sup.tick)
+        await self._say(connector, chat_id,
+                        f"Starting {name} in {html.escape(path)}.\n"
+                        "Claude asks once whether you trust a new folder; I will pass that on here. "
+                        f"After that, look for \"{name}\" under Code in the Claude app.")
+
+    def _target(self, name: str) -> str | None:
+        if name == "login":
+            return login_mod.SESSION
+        if name in self._sup.names():
+            return tmux_name(name)
+        return None
+
+    def _unknown(self, name: str) -> str:
+        return f"Unknown session {name!r}. Sessions: " + (", ".join(self._sup.names()) or "none")
+
+    # -- login --------------------------------------------------------------
+
+    async def _login_start(self, connector: Any, chat_id: str) -> None:
+        try:
+            url = await asyncio.to_thread(self._relay.start)
+        except LoginError as exc:
+            await self._say(connector, chat_id, f"Could not start login: {exc}")
+            return
+        await self._say(
+            connector, chat_id,
+            "1. Open this link and sign in:\n"
+            f"{html.escape(url)}\n\n"
+            "2. Copy the code it shows and send it here as your next message.\n"
+            "Send .cancel to abandon.")
+
+    async def _login_code(self, connector: Any, chat_id: str, code: str, raw: Any) -> None:
+        # The code is single-use, but do not leave it in the chat.
+        mid = getattr(getattr(raw, "effective_message", None), "message_id", None)
+        if mid is not None:
+            try:
+                await connector.delete_message(chat_id, str(mid))
+            except Exception:
+                pass
+        result = await asyncio.to_thread(self._relay.submit, code)
+        if not result.ok:
+            await self._say(connector, chat_id, result.message)
+            return
+        self._store.delete(LOGGED_OUT_KEY)
+        status = await asyncio.to_thread(claude_cli.auth_status, self._claude)
+        restarted = []
+        for name in self._sup.names():
+            if await asyncio.to_thread(self._sup.restart, name):
+                restarted.append(name)
+        msg = "Signed in. " + format_auth(status)
+        if restarted:
+            msg += "\nRestarted: " + ", ".join(restarted)
+        await self._say(connector, chat_id, msg)
+
+    # -- monitor ------------------------------------------------------------
+
+    def auth_notice(self, status: claude_cli.AuthStatus,
+                    now: datetime | None = None) -> str | None:
+        """Decide whether the login state deserves a (non-repeated) message."""
+        if not status.ok:
+            return None
+        if not status.remote_control_capable:
+            if self._store.get(LOGGED_OUT_KEY):
+                return None
+            self._store.set(LOGGED_OUT_KEY, "1")
+            return "Claude is signed out on the hub; Remote Control is down. Send .login"
+        self._store.delete(LOGGED_OUT_KEY)
+        left = status.hours_left(now)
+        if left is None or left > WARN_HOURS or status.expires_at is None:
+            return None
+        stamp = status.expires_at.isoformat()
+        if self._store.get(WARNED_KEY) == stamp:
+            return None
+        self._store.set(WARNED_KEY, stamp)
+        if left <= 0:
+            return "Claude login on the hub has expired. Send .login"
+        return (f"Claude login on the hub expires in {_fmt_duration(left * 3600)}. "
+                "Send .login to renew it now.")
+
+    async def monitor(self, connector: Any) -> None:
+        self.bind(connector)
+        last_auth = 0.0
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                events = await asyncio.to_thread(self._sup.tick)
+                events += self.machine_notices()
+                if loop.time() - last_auth >= AUTH_INTERVAL or last_auth == 0.0:
+                    last_auth = loop.time()
+                    status = await asyncio.to_thread(claude_cli.auth_status, self._claude)
+                    notice = self.auth_notice(status, datetime.now(timezone.utc))
+                    if notice:
+                        events.append(notice)
+                chat_id = self._store.get(CHAT_KEY)
+                if chat_id:
+                    for event in events:
+                        await self._say(connector, chat_id, event)
+                elif events:
+                    log.warning("no owner chat yet; dropped: %s", events)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("monitor tick failed")
+            await asyncio.sleep(RC_INTERVAL)
+
+    async def _say(self, connector: Any, chat_id: str, text: str) -> None:
+        try:
+            await connector.send_message(chat_id, text)
+        except Exception as exc:
+            log.error("send failed: %s", exc)

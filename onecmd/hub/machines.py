@@ -1,0 +1,234 @@
+"""Machine registry: one-time join tokens and enrolled machines.
+
+Secrets are never stored: join tokens and agent secrets are kept as SHA-256
+digests and compared in constant time.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+
+TOKEN_TTL = 15 * 60
+PENDING_TTL = 24 * 3600       # an unanswered join request is dropped after this
+MAX_PENDING = 10              # join requests waiting for an answer at one time
+ONLINE_WITHIN = 90.0          # seconds since last heartbeat
+HEARTBEAT_INTERVAL = 30
+_NAME_OK = re.compile(r"[^a-z0-9-]+")
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def clean_name(hostname: str) -> str:
+    name = _NAME_OK.sub("-", (hostname or "").split(".")[0].lower()).strip("-")[:28]
+    return name or "machine"
+
+
+@dataclass(frozen=True)
+class Machine:
+    id: str
+    name: str
+    joined_at: float
+    last_seen: float
+    inventory: dict[str, Any]
+    approved: bool = True
+    origin: str = ""              # address the join request came from
+
+    def online(self, now: float) -> bool:
+        return now - self.last_seen <= ONLINE_WITHIN
+
+
+def summarize(inv: dict[str, Any]) -> str:
+    parts: list[str] = []
+    gpus = inv.get("gpus") or []
+    if gpus:
+        counts: dict[tuple[str, int], int] = {}
+        for g in gpus:
+            key = (str(g.get("name", "GPU")), int(g.get("vram_mb", 0)))
+            counts[key] = counts.get(key, 0) + 1
+        parts += [f"{n}× {name} {round(vram / 1024)}GB" for (name, vram), n in counts.items()]
+    else:
+        parts.append("no GPU")
+    if inv.get("cpus"):
+        parts.append(f"{inv['cpus']} cpu")
+    if inv.get("mem_mb"):
+        parts.append(f"{round(inv['mem_mb'] / 1024)} GB RAM")
+    if inv.get("disk_total_gb"):
+        parts.append(f"{inv.get('disk_free_gb', 0)} GB free disk")
+    parts.append(f"docker {inv['docker']}" if inv.get("docker") else "no docker")
+    if inv.get("video_devices"):
+        parts.append(f"{len(inv['video_devices'])} camera device(s)")
+    if inv.get("os"):
+        parts.append(str(inv["os"]))
+    return " · ".join(parts)
+
+
+class Registry:
+    def __init__(self, db_path: str, *, clock: Callable[[], float] = time.time) -> None:
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._conn.executescript(
+            "CREATE TABLE IF NOT EXISTS machines(id TEXT PRIMARY KEY, name TEXT UNIQUE,"
+            " secret_hash TEXT, joined_at REAL, last_seen REAL, inventory TEXT);"
+            "CREATE TABLE IF NOT EXISTS join_tokens(token_hash TEXT PRIMARY KEY, expires_at REAL);"
+            "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);")
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(machines)")}
+        if "approved" not in cols:
+            self._conn.execute("ALTER TABLE machines ADD COLUMN approved INTEGER NOT NULL DEFAULT 1")
+            self._conn.execute("ALTER TABLE machines ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
+        self._conn.commit()
+
+    # -- standing invite (reusable link; joins through it need approval) ------
+
+    def invite_key(self) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM settings WHERE key = 'invite'").fetchone()
+        return row[0] if row and row[0] else None
+
+    def reset_invite(self) -> str:
+        """Create or replace the invite key.  The old link stops working."""
+        key = secrets.token_urlsafe(18)
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO settings VALUES('invite', ?)", (key,))
+            self._conn.commit()
+        return key
+
+    def disable_invite(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM settings WHERE key = 'invite'")
+            self._conn.commit()
+
+    def link_valid(self, token: str) -> bool:
+        key = self.invite_key()
+        if key and hmac.compare_digest(key.encode(), token.encode()):
+            return True
+        return self.token_valid(token)
+
+    # -- join tokens --------------------------------------------------------
+
+    def new_token(self) -> str:
+        token = secrets.token_urlsafe(18)
+        now = self._clock()
+        with self._lock:
+            self._conn.execute("DELETE FROM join_tokens WHERE expires_at < ?", (now,))
+            self._conn.execute("INSERT INTO join_tokens VALUES(?, ?)",
+                               (_digest(token), now + TOKEN_TTL))
+            self._conn.commit()
+        return token
+
+    def token_valid(self, token: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT expires_at FROM join_tokens WHERE token_hash = ?",
+                                     (_digest(token),)).fetchone()
+        return row is not None and row[0] >= self._clock()
+
+    # -- machines -----------------------------------------------------------
+
+    def join(self, token: str, inventory: dict[str, Any],
+             origin: str = "") -> tuple[Machine, str] | None | str:
+        """Enrol a machine.
+
+        A one-time token (from .join) enrols it at once.  The standing invite
+        key enrols it as *pending*: it is not part of the fleet until approved.
+        Returns (machine, secret); None if the token is not accepted; "full"
+        if too many requests are already waiting.
+        """
+        now = self._clock()
+        invite = self.invite_key()
+        with self._lock:
+            self._conn.execute("DELETE FROM machines WHERE approved = 0 AND joined_at < ?",
+                               (now - PENDING_TTL,))
+            cur = self._conn.execute(
+                "DELETE FROM join_tokens WHERE token_hash = ? AND expires_at >= ?",
+                (_digest(token), now))
+            approved = cur.rowcount == 1
+            if not approved:
+                if not (invite and hmac.compare_digest(invite.encode(), token.encode())):
+                    self._conn.commit()
+                    return None            # unknown, expired or already used
+                waiting = self._conn.execute(
+                    "SELECT COUNT(*) FROM machines WHERE approved = 0").fetchone()[0]
+                if waiting >= MAX_PENDING:
+                    self._conn.commit()
+                    return "full"
+            base = clean_name(str(inventory.get("hostname", "")))
+            taken = {r[0] for r in self._conn.execute("SELECT name FROM machines")}
+            name, n = base, 1
+            while name in taken:
+                n += 1
+                name = f"{base}-{n}"
+            mid, secret = secrets.token_hex(8), secrets.token_urlsafe(32)
+            self._conn.execute(
+                "INSERT INTO machines(id, name, secret_hash, joined_at, last_seen, inventory,"
+                " approved, origin) VALUES(?,?,?,?,?,?,?,?)",
+                (mid, name, _digest(secret), now, now, json.dumps(inventory),
+                 int(approved), origin[:64]))
+            self._conn.commit()
+        return Machine(mid, name, now, now, inventory, approved, origin[:64]), secret
+
+    def approve(self, name: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE machines SET approved = 1 WHERE name = ? AND approved = 0", (name,))
+            self._conn.commit()
+        return cur.rowcount == 1
+
+    def is_approved(self, mid: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT approved FROM machines WHERE id = ?", (mid,)).fetchone()
+        return bool(row and row[0])
+
+    def authenticate(self, bearer: str) -> str | None:
+        """Return the machine id for an 'id.secret' credential, else None."""
+        mid, _, secret = bearer.partition(".")
+        if not mid or not secret:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT secret_hash FROM machines WHERE id = ?",
+                                     (mid,)).fetchone()
+        # Compare against a dummy when the id is unknown so timing is the same.
+        expected = row[0] if row else _digest("")
+        ok = hmac.compare_digest(expected, _digest(secret))
+        return mid if (ok and row) else None
+
+    def heartbeat(self, mid: str, inventory: dict[str, Any] | None) -> None:
+        with self._lock:
+            if inventory is not None:
+                self._conn.execute("UPDATE machines SET last_seen = ?, inventory = ? WHERE id = ?",
+                                   (self._clock(), json.dumps(inventory), mid))
+            else:
+                self._conn.execute("UPDATE machines SET last_seen = ? WHERE id = ?",
+                                   (self._clock(), mid))
+            self._conn.commit()
+
+    def list(self, pending: bool = False) -> list[Machine]:
+        """Machines in the fleet; with *pending*, the ones waiting for approval instead."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, name, joined_at, last_seen, inventory, approved, origin"
+                " FROM machines WHERE approved = ? ORDER BY name", (0 if pending else 1,)
+            ).fetchall()
+        out = []
+        for mid, name, joined, seen, inv, approved, origin in rows:
+            try:
+                data = json.loads(inv or "{}")
+            except ValueError:
+                data = {}
+            out.append(Machine(mid, name, joined, seen, data, bool(approved), origin))
+        return out
+
+    def forget(self, name: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM machines WHERE name = ?", (name,))
+            self._conn.commit()
+        return cur.rowcount == 1

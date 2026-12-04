@@ -1,0 +1,119 @@
+# 1cmd hub (phase 1)
+
+Runs on the machine where your Claude Code sessions live (today: the jump host).
+
+- Keeps one `claude remote-control` server per configured folder alive in tmux,
+  restarts it when it dies and reattaches to the same conversation when Claude
+  still allows it (about 4 hours).
+- Warns you on Telegram a day before the claude.ai login expires.
+- Lets you redo the login from your phone: `.login` sends the sign-in link, you
+  send back the code.
+
+It only ever calls the official CLI (`claude auth status`, `claude auth login`,
+`claude remote-control`). It does not read or copy Claude credentials.
+
+## Setup
+
+Needs Claude Code installed and signed in with a claude.ai account. Then:
+
+```bash
+curl -fsSL https://1cmd.ai/hub.sh | bash
+```
+
+It asks for one thing, the Telegram bot token (from @BotFather), then installs
+into `~/.1cmd`, starts the hub (systemd user service; tmux where there is no
+systemd) and prints a 6-digit pairing code.
+
+1. Send that code to your bot. You are now its owner; until then the bot
+   answers nobody.
+2. `.add face ~/apps/face` — starts a Claude session in that folder (created if
+   it is under your home). Claude asks once whether you trust a new folder; the
+   bot relays the question and you answer `.keys face y`.
+3. Open the Claude app: `face` is under Code.
+
+Re-running the installer upgrades the code and keeps the configuration.
+tmux and, if the machine has no Python 3.11+, a private Python (via uv) are
+installed for you. Until `1cmd.ai/hub.sh` is published, use the file from the
+repository: `curl -fsSL https://raw.githubusercontent.com/warlockee/1cmd-ai/<branch>/install-hub.sh | ONECMD_REF=<branch> bash`.
+
+`~/.1cmd/hub.toml` is written by the installer; sessions added with `.add`
+live in `~/.1cmd/hub.sqlite`. You can still declare sessions in the file:
+
+```toml
+[[session]]
+name = "camera"
+dir = "/srv/camera"
+trust = true                  # answer "Trust this folder?" with yes
+```
+
+## Adding machines
+
+Once the hub is up, a machine joins with one pasted line and no questions:
+
+1. Send `.join` to the bot. It replies with
+   `curl -fsSL https://<hub>/j/<token> | sh` (works once, for 15 minutes).
+2. Paste it on the new machine. It needs only `curl` and `python3` (3.8+); no
+   root, no open ports, nothing else installed.
+3. The bot tells you it joined, with what it found: GPUs, CPU, memory, disk,
+   Docker, cameras. `.machines` lists them; `.forget <name>` removes one.
+
+The machine only makes outbound HTTPS calls to the hub. It keeps a secret of
+its own in `~/.1cmd/agent.json`; the hub stores only a digest of it. The bot
+tells you when a machine stops checking in and when it comes back.
+
+### One line for every machine
+
+If you would rather not fetch a fresh line each time, `.invite` gives a
+reusable one. A machine that runs it is only *asking*: the bot shows you its
+name, address and hardware with Approve / Deny buttons, and it is not part of
+the fleet until you approve. Requests you do not answer are dropped after a
+day, and at most 10 can wait at once. `.invite reset` replaces the line (the
+old one stops working), `.invite off` turns it off.
+
+The name and hardware in a request are whatever the asking machine reports, so
+approve only requests you are expecting.
+
+At this stage the agent reports inventory and liveness. Running commands,
+deploying and `ssh` through the hub come with the next phase.
+
+For `.join` to work the hub needs an address machines can reach, with TLS:
+
+```toml
+public_url = "https://hub.example.com"
+listen = "127.0.0.1:8787"       # default
+```
+
+and a TLS proxy in front, e.g. Caddy: `hub.example.com { reverse_proxy 127.0.0.1:8787 }`.
+Plain http is refused except for localhost, because the join token and the
+machine secret travel over this address.
+
+## Commands (owner only)
+
+| Command | What it does |
+|---|---|
+| `.status` | Login state and time left, plus every session |
+| `.sessions` | Sessions only |
+| `.login` | Start a re-login; your next message is taken as the code |
+| `.cancel` | Abandon a login in progress |
+| `.join` | One line to paste on a new machine |
+| `.invite` / `.invite reset` / `.invite off` | Reusable join line; each machine then needs your approval |
+| `.approve <machine>` / `.deny <machine>` | Answer a join request (same as the buttons) |
+| `.machines` | Machines in this hub, online state, hardware |
+| `.forget <machine>` | Remove a machine |
+| `.add <name> <folder>` | New session in that folder |
+| `.remove <name>` | Stop and forget a session added with `.add` (folder untouched) |
+| `.restart <name>` | Restart one session (fresh conversation) |
+| `.screen <name>` | Show what is on that session's terminal (`login` works too) |
+| `.keys <name> <text>` | Type text + Enter into it, e.g. to answer a prompt |
+
+## Notes
+
+- Sessions keep running when the hub itself restarts; it adopts them.
+- A session that exits three times right after starting is left alone and
+  reported, with the last lines of its screen.
+- `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` are removed from the
+  environment of everything the hub starts: with either set, Claude ignores
+  the claude.ai login and Remote Control cannot start.
+- The login relay depends on what `claude auth login` prints (a sign-in URL,
+  then a "Paste code" prompt). If an update changes that, `.login` reports the
+  raw screen and `.screen login` / `.keys login <code>` still work.
