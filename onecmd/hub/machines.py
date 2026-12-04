@@ -157,7 +157,9 @@ def gpu_busy(g: dict[str, Any]) -> bool:
 
 
 class Registry:
-    def __init__(self, db_path: str, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, db_path: str, *, clock: Callable[[], float] = time.time,
+                 invite_approval: bool = False) -> None:
+        self._invite_approval = invite_approval   # True: invite joins wait for .approve
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._lock = threading.Lock()
         self._clock = clock
@@ -283,8 +285,9 @@ class Registry:
              origin: str = "") -> tuple[Machine, str] | None | str:
         """Enrol a machine.
 
-        A one-time token (from .join) enrols it at once.  The standing invite
-        key enrols it as *pending*: it is not part of the fleet until approved.
+        A one-time token (from .join) enrols it at once, and so does the
+        standing invite key, unless invite_approval is on: then it enrols the
+        machine as *pending* until the owner approves it.
         Returns (machine, secret); None if the token is not accepted; "full"
         if too many requests are already waiting.
         """
@@ -302,6 +305,8 @@ class Registry:
                 if not (invite and hmac.compare_digest(invite.encode(), token.encode())):
                     self._conn.commit()
                     return None            # unknown, expired or already used
+                approved = not self._invite_approval
+            if not approved:
                 waiting = self._conn.execute(
                     "SELECT COUNT(*) FROM machines WHERE approved = 0").fetchone()[0]
                 if waiting >= MAX_PENDING:

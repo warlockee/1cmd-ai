@@ -66,15 +66,12 @@ tells you when a machine stops checking in and when it comes back.
 
 ### One line for every machine
 
-If you would rather not fetch a fresh line each time, `.invite` gives a
-reusable one. A machine that runs it is only *asking*: the bot shows you its
-name, address and hardware with Approve / Deny buttons, and it is not part of
-the fleet until you approve. Requests you do not answer are dropped after a
-day, and at most 10 can wait at once. `.invite reset` replaces the line (the
-old one stops working), `.invite off` turns it off.
-
-The name and hardware in a request are whatever the asking machine reports, so
-approve only requests you are expecting.
+`.invite` gives a reusable line: every machine that runs it joins straight away,
+and the bot tells you which one joined with its hardware. `.invite reset`
+replaces the line (the old one stops working), `.invite off` turns it off, and
+`.forget <machine>` removes a machine. If you want to approve each machine
+yourself instead, set `invite_approval = true` in hub.toml: joins then wait for
+the Approve button (or `.approve` / `.deny`).
 
 ### Resource dashboard
 
@@ -157,6 +154,7 @@ machine secret travel over this address.
 | `.forget <machine>` | Remove a machine |
 | `.add <name> <folder>` | New session in that folder |
 | `.remove <name>` | Stop and forget a session added with `.add` (folder untouched) |
+| `.mode <name> <mode>` | Permission mode for a session, e.g. `bypassPermissions` (no prompts at all) |
 | `.restart <name>` | Restart one session (fresh conversation) |
 | `.screen <name>` | Show what is on that session's terminal (`login` works too) |
 | `.keys <name> <text>` | Type text + Enter into it, e.g. to answer a prompt |

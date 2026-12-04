@@ -58,7 +58,7 @@ async def _run(cfg: HubConfig, claude: str) -> None:
     extra = tuple(s for s in stored_sessions(store) if s.name not in taken)
     sup = Supervisor(cfg.sessions + extra, claude, store)
     from onecmd.hub.machines import Registry
-    registry = Registry(str(cfg.state_dir / "machines.sqlite"))
+    registry = Registry(str(cfg.state_dir / "machines.sqlite"), invite_approval=cfg.invite_approval)
     from onecmd.hub.jobs import Broker
     from onecmd.hub.tunnel import Tunnels
     broker = Broker() if cfg.public_url else None

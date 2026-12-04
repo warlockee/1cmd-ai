@@ -208,7 +208,7 @@ def fake(tmp_path, monkeypatch):
     # Unique tmux names so parallel/aborted runs never touch real hub sessions.
     monkeypatch.setattr(tmuxctl, "PREFIX", f"1cmdtest-{uuid.uuid4().hex[:6]}-")
     yield tmp_path
-    for name in ("login", "rc-a", "rc-b"):
+    for name in ("login", "rc-a", "rc-b", "rc-ops"):
         tmuxctl.kill(name)
 
 
@@ -727,7 +727,7 @@ def test_agent_is_stdlib_only_and_py38_syntax():
 def test_registry_invite_makes_pending_machines(tmp_path):
     from onecmd.hub.machines import MAX_PENDING, PENDING_TTL
     clock = Clock()
-    reg = Registry(str(tmp_path / "m.sqlite"), clock=clock)
+    reg = Registry(str(tmp_path / "m.sqlite"), clock=clock, invite_approval=True)
     assert reg.invite_key() is None and reg.join("x" * 24, INV) is None
     key = reg.reset_invite()
     assert reg.link_valid(key) and not reg.link_valid(key + "x")
@@ -781,6 +781,7 @@ class ButtonConnector(FakeConnector):
 async def test_invite_line_then_approve_end_to_end(live_hub, tmp_path):
     import asyncio
     hub, _, reg, url = live_hub
+    reg._invite_approval = True
     conn = ButtonConnector()
     hub.bind(conn)
     await hub.on_message(conn, "1", "1", ".invite")
@@ -855,7 +856,7 @@ def test_join_codes_are_short_and_case_insensitive(tmp_path):
     code = codes.pop()
     assert reg.link_valid(code.upper()) and reg.join(f" {code.upper()} ", INV)[0].approved
     key = reg.reset_invite()
-    assert len(key) == CODE_LEN and not reg.join(key.upper(), INV)[0].approved
+    assert len(key) == CODE_LEN and reg.join(key.upper(), INV)[0].approved
 
 
 def test_guess_limiter(tmp_path):
@@ -1250,6 +1251,7 @@ async def test_api_poll_requires_a_known_approved_machine(live_hub):
     assert (await get(url + "/api/poll", method="POST", data=b"{}", headers=hdr))[0] == 401
     assert (await get(url + "/api/result", method="POST", data=b"{}", headers=hdr))[0] == 401
     # A machine still waiting for approval can poll but is never handed a job.
+    reg._invite_approval = True
     key = reg.reset_invite()
     m, secret = reg.join(key, INV)
     auth = dict(hdr, Authorization=f"Bearer {m.id}.{secret}")
@@ -1439,3 +1441,54 @@ async def test_add_trusts_the_folder_and_writes_the_guide(fake):
     from onecmd.hub.fleetkey import write_session_guide
     write_session_guide(str(work))
     assert (work / "CLAUDE.md").read_text() == "mine"           # never overwrites yours
+
+
+
+async def test_invite_joins_directly_by_default(live_hub, tmp_path):
+    import asyncio
+    hub, conn, reg, url = live_hub
+    await hub.on_message(conn, "1", "1", ".invite")
+    assert "joins straight away" in conn.sent[-1][1]
+    line = conn.sent[-1][1].split("<code>")[1].split("</code>")[0]
+    for n in ("a", "b"):                       # the same line, twice, no approval step
+        home = tmp_path / n
+        home.mkdir()
+        env = {"HOME": str(home), "PATH": os.environ["PATH"], "ONECMD_NO_SERVICE": "1"}
+        r = await asyncio.to_thread(subprocess.run, ["sh", "-c", line], env=env,
+                                    capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and "joined as" in r.stdout, r.stderr
+    assert len(reg.list()) == 2 and reg.list(pending=True) == []
+    assert _wait(lambda: sum("joined." in t for _, t in conn.sent) == 2)
+
+
+def test_config_invite_approval():
+    assert parse({}, env={}).invite_approval is False
+    assert parse({"invite_approval": True}, env={}).invite_approval is True
+    with pytest.raises(ConfigError):
+        parse({"invite_approval": "yes"}, env={})
+
+
+@needs_tmux
+async def test_mode_command_restarts_with_the_new_permission_mode(fake):
+    from onecmd.hub.config import stored_sessions
+    claude = str(fake / "claude")
+    store = Store(str(fake / "s.sqlite"))
+    sup = Supervisor((), claude, store)
+    hub = Hub(store, sup, claude, owner_id=1)
+    c = FakeConnector()
+    work = fake / "ops"
+    work.mkdir()
+    await hub.on_message(c, "1", "1", f".add ops {work}")
+    assert _wait(lambda: _alive("ops"))
+    await hub.on_message(c, "1", "1", ".mode ops bypasspermissions")
+    assert "permission mode bypassPermissions; restarted" in c.sent[-1][1]
+    assert stored_sessions(store)[0].permission_mode == "bypassPermissions"
+    calls = fake / "rc_calls"
+    ok = _wait(lambda: calls.exists() and "--permission-mode bypassPermissions" in calls.read_text())
+    assert ok, (calls.exists() and calls.read_text(), tmuxctl.capture(tmux_name("ops")))
+    # Survives a hub restart.
+    again = Supervisor(stored_sessions(store), claude, store)
+    assert again.spec("ops").permission_mode == "bypassPermissions"
+    for bad, why in ((".mode ops yolo", "Unknown mode"), (".mode", "Usage"), (".mode nope plan", "Unknown session")):
+        await hub.on_message(c, "1", "1", bad)
+        assert why in c.sent[-1][1]

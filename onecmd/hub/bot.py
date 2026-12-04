@@ -20,6 +20,8 @@ Commands (owner only):
   .rename <machine> <new name>
   .label <machine> <label>...   /  .unlabel <machine> <label>...
   .forget <machine>  remove a machine
+  .mode <name> <mode>   permission mode for a session's new conversations
+                     (bypassPermissions = no permission prompts at all)
   .restart <name>    restart one Remote Control session
   .screen <name>     show what is on that session's screen (also: login)
   .keys <name> <text>  type text + Enter into it (answer a prompt)
@@ -61,7 +63,7 @@ HELP = (
     ".login — sign in to Claude again from here\n"
     ".cancel — abandon a login in progress\n"
     ".join — add a machine (gives you one line to paste on it)\n"
-    ".invite — reusable join line (each machine then needs your OK)\n"
+    ".invite — reusable join line for any number of machines\n"
     ".dash — open the resource dashboard in a browser\n"
     ".machines — machines in this hub\n"
     ".run <machine|label|all> <command> — run a shell command (add -t 300 for a longer limit)\n"
@@ -72,6 +74,7 @@ HELP = (
     ".forget <machine> — remove a machine\n"
     ".add <name> <folder> — new session in that folder\n"
     ".remove <name> — stop and forget a session\n"
+    ".mode <name> <mode> — e.g. .mode ops bypassPermissions (no permission prompts)\n"
     ".restart <name> — restart a session\n"
     ".screen <name> — show a session's screen (or: login)\n"
     ".keys <name> <text> — type text + Enter into it"
@@ -299,6 +302,8 @@ class Hub:
                 config_mod.save_sessions(self._store, stored)
                 await asyncio.to_thread(self._sup.remove, rest)
                 await self._say(connector, chat_id, f"Removed {rest}. Its folder is untouched.")
+        elif cmd == ".mode":
+            await self._set_mode(connector, chat_id, rest)
         elif cmd == ".restart":
             if rest not in self._sup.names():
                 await self._say(connector, chat_id, self._unknown(rest))
@@ -348,8 +353,11 @@ class Hub:
         await self._say(connector, chat_id,
                         "Reusable line for any new machine:\n\n"
                         f"<code>{html.escape(line)}</code>\n\n"
-                        "A machine that runs it is not in until you approve it here. "
-                        "Anyone who has this line can ask, so .invite reset if it leaks.")
+                        + ("A machine that runs it is not in until you approve it here. "
+                           "Anyone who has this line can ask, so .invite reset if it leaks."
+                           if self._registry._invite_approval else
+                           "A machine that runs it joins straight away; I tell you here when it does. "
+                           "Anyone who has this line can join, so .invite reset if it leaks."))
 
     def _decide(self, approve: bool, name: str) -> str:
         if self._registry is None or not name:
@@ -558,6 +566,34 @@ class Hub:
             out.append(f"{m.name} is back online." if online else
                        f"{m.name} went offline (no check-in for {_fmt_duration(now - m.last_seen)}).")
         return out
+
+    async def _set_mode(self, connector: Any, chat_id: str, rest: str) -> None:
+        from onecmd.hub.config import PERMISSION_MODES
+        name, _, mode = rest.partition(" ")
+        mode = mode.strip()
+        if not name or not mode:
+            await self._say(connector, chat_id,
+                            "Usage: .mode <session> <mode>   modes: " + ", ".join(sorted(PERMISSION_MODES)))
+            return
+        match = {m.lower(): m for m in PERMISSION_MODES}.get(mode.lower())
+        if match is None:
+            await self._say(connector, chat_id, f"Unknown mode {mode!r}. Modes: " + ", ".join(sorted(PERMISSION_MODES)))
+            return
+        stored = list(config_mod.stored_sessions(self._store))
+        if name not in [s.name for s in stored]:
+            await self._say(connector, chat_id, self._unknown(name) if name not in self._sup.names()
+                            else f"{name} comes from hub.toml; set permission_mode there.")
+            return
+        new = [SessionSpec(name=s.name, dir=s.dir, permission_mode=match, trust=s.trust)
+               if s.name == name else s for s in stored]
+        config_mod.save_sessions(self._store, new)
+        self._sup.update(next(s for s in new if s.name == name))
+        ok = await asyncio.to_thread(self._sup.restart, name)
+        note = (" Claude will not ask before running commands or editing files in it."
+                if match == "bypassPermissions" else "")
+        await self._say(connector, chat_id,
+                        f"{name}: permission mode {match}; restarted{'' if ok else ' (failed, see .screen ' + name + ')'}."
+                        + note + " Open a new conversation in the Claude app for it to apply.")
 
     async def _add(self, connector: Any, chat_id: str, rest: str) -> None:
         name, _, folder = rest.partition(" ")

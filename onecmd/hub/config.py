@@ -50,6 +50,7 @@ class HubConfig:
     pair_code: str | None = None      # until there is an owner, only this message is accepted
     public_url: str | None = None     # how machines reach this hub, e.g. https://hub.example.com
     listen: str = "127.0.0.1:8787"    # where the hub API listens (put TLS in front)
+    invite_approval: bool = False     # True: machines joining with .invite wait for .approve
     state_dir: Path = field(default=DEFAULT_DIR)
 
 
@@ -111,9 +112,12 @@ def parse(data: dict, *, env: dict[str, str] | None = None,
     host, _, port = listen.rpartition(":")
     if not host or not port.isdigit():
         raise ConfigError("listen must look like 127.0.0.1:8787")
+    invite_approval = data.get("invite_approval", False)
+    if not isinstance(invite_approval, bool):
+        raise ConfigError("invite_approval must be true or false")
     return HubConfig(token=token, sessions=tuple(sessions),
                      claude_bin=claude_bin, owner_id=owner, pair_code=pair,
-                     public_url=public_url, listen=listen)
+                     public_url=public_url, listen=listen, invite_approval=invite_approval)
 
 
 def load(path: Path | None = None) -> HubConfig:

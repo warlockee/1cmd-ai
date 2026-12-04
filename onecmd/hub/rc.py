@@ -156,6 +156,14 @@ class Supervisor:
             self._rt[spec.name] = _Runtime()
             return True
 
+    def update(self, spec: SessionSpec) -> bool:
+        """Change a session's settings; takes effect at its next (re)start."""
+        with self._lock:
+            if spec.name not in self._specs:
+                return False
+            self._specs[spec.name] = spec
+            return True
+
     def remove(self, name: str) -> bool:
         with self._lock:
             if self._specs.pop(name, None) is None:
