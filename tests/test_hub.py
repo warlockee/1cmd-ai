@@ -1492,3 +1492,26 @@ async def test_mode_command_restarts_with_the_new_permission_mode(fake):
     for bad, why in ((".mode ops yolo", "Unknown mode"), (".mode", "Usage"), (".mode nope plan", "Unknown session")):
         await hub.on_message(c, "1", "1", bad)
         assert why in c.sent[-1][1]
+
+
+@needs_tmux
+def test_reattached_run_is_followed_by_a_fresh_server(fake):
+    (fake / "can_continue").touch()
+    log = fake / "rc_calls"
+    lines = lambda: log.read_text().splitlines() if log.exists() else []
+    clock = Clock()
+    sup, _ = _sup(fake, clock)
+    sup.tick()
+    assert _wait(lambda: len(lines()) == 1)
+    sup.tick()                                   # seen running
+    clock.t += 600
+    tmuxctl.kill(tmux_name("a"))                 # crash: reattach once
+    sup.tick()
+    assert _wait(lambda: len(lines()) == 2)
+    sup.tick()
+    clock.t += 600
+    tmuxctl.kill(tmux_name("a"))                 # the reattached conversation ended
+    sup.tick()
+    assert _wait(lambda: len(lines()) == 3), lines()
+    calls = lines()
+    assert "--continue" not in calls[0] and "--continue" in calls[1] and "--continue" not in calls[2]

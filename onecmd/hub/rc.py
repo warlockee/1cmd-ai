@@ -221,7 +221,11 @@ class Supervisor:
                         f"{rt.last_exit}\nFix it, then send .restart {name}")
                     continue
 
-            use_continue = (now - self._last_alive(name)) < CONTINUE_WINDOW
+            # Reattach once after a crash. A reattached run is a single conversation
+            # (no new ones can be opened under it); when it ends, go back to a
+            # normal server instead of reattaching again.
+            use_continue = ((now - self._last_alive(name)) < CONTINUE_WINDOW
+                            and not rt.used_continue)
             if not self._start(spec, use_continue):
                 rt.gave_up = True
                 events.append(f"Could not start session {name} (tmux failed).")
