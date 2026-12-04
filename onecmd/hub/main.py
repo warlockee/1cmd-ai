@@ -60,7 +60,9 @@ async def _run(cfg: HubConfig, claude: str) -> None:
     from onecmd.hub.machines import Registry
     registry = Registry(str(cfg.state_dir / "machines.sqlite"))
     from onecmd.hub.jobs import Broker
+    from onecmd.hub.tunnel import Tunnels
     broker = Broker() if cfg.public_url else None
+    tunnels = Tunnels(broker) if broker else None
     hub = Hub(store, sup, claude, owner_id=cfg.owner_id, pair_code=cfg.pair_code,
               registry=registry, public_url=cfg.public_url, broker=broker)
     # Keep messages sent during a hub restart: an approval must not vanish.
@@ -73,7 +75,10 @@ async def _run(cfg: HubConfig, claude: str) -> None:
         import uvicorn
         from onecmd.hub.web import create_app
         host, _, port = cfg.listen.rpartition(":")
-        app = create_app(registry, cfg.public_url, on_joined=hub.on_machine_joined, broker=broker)
+        phost, _, pport = (os.environ.get("ONECMD_PROXY_LISTEN", "127.0.0.1:8788")).rpartition(":")
+        app = create_app(registry, cfg.public_url, on_joined=hub.on_machine_joined,
+                         broker=broker, tunnels=tunnels,
+                         proxy_host=phost or "127.0.0.1", proxy_port=int(pport))
         server = uvicorn.Server(uvicorn.Config(app, host=host, port=int(port),
                                                log_level="warning", access_log=False))
         tasks.add(asyncio.create_task(server.serve()))

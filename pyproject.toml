@@ -46,6 +46,7 @@ dev = ["pytest", "pytest-cov", "pytest-asyncio"]
 [project.scripts]
 onecmd = "onecmd.main:main"
 1cmd-hub = "onecmd.hub.main:main"
+1cmd = "onecmd.hub.cli:main"
 
 [build-system]
 requires = ["setuptools>=68.0"]

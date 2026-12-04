@@ -19,12 +19,13 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 
 import asyncio
 
 from onecmd.hub import dashpage
 from onecmd.hub.jobs import Broker
+from onecmd.hub.tunnel import CHUNK, Tunnels
 from onecmd.hub.machines import (DASH_SESSION_TTL, HEARTBEAT_INTERVAL, GuessLimiter, Machine,
                                  Registry)
 
@@ -147,9 +148,27 @@ POLL_HOLD = 25.0       # seconds a poll stays open; keep under the proxy's read 
 
 def create_app(registry: Registry, public_url: str,
                on_joined: JoinedFn | None = None, broker: Broker | None = None,
-               poll_hold: float = POLL_HOLD) -> FastAPI:
-    app = FastAPI(title="1cmd hub", docs_url=None, redoc_url=None, openapi_url=None)
+               poll_hold: float = POLL_HOLD, tunnels: Tunnels | None = None,
+               proxy_host: str | None = None, proxy_port: int = 0) -> FastAPI:
+    want_proxy = tunnels is not None and proxy_host and proxy_port
+    lifespan = None
+    if want_proxy:
+        from contextlib import asynccontextmanager
+
+        from onecmd.hub.proxy import start_proxy_server
+
+        @asynccontextmanager
+        async def lifespan(_app):
+            srv = await start_proxy_server(proxy_host, proxy_port, registry, tunnels)
+            try:
+                yield
+            finally:
+                srv.close()
+
+    app = FastAPI(title="1cmd hub", docs_url=None, redoc_url=None, openapi_url=None,
+                  lifespan=lifespan)
     guesses = GuessLimiter(registry._clock)
+
     agent_sha = current_agent_sha()
     base = public_url.rstrip("/")
     secure = base.startswith("https://")
@@ -266,9 +285,14 @@ def create_app(registry: Registry, public_url: str,
         deadline = asyncio.get_running_loop().time() + poll_hold
         while True:
             # Checked on every pass: turning a machine off stops jobs already queued for it.
-            job = broker.take(mid) if registry.may_exec(mid) else None
-            if job is not None or asyncio.get_running_loop().time() >= deadline:
-                return {"job": job}
+            allowed = registry.may_exec(mid)
+            job = broker.take(mid) if allowed else None
+            tun = broker.take_tunnel(mid) if allowed else None
+            if job is not None or tun is not None or asyncio.get_running_loop().time() >= deadline:
+                out: dict[str, Any] = {"job": job}
+                if tun is not None:
+                    out["tunnel"] = tun
+                return out
             await asyncio.sleep(0.2)
 
     @app.post("/api/result")
@@ -286,6 +310,40 @@ def create_app(registry: Registry, public_url: str,
         ok = broker.finish(mid, str(data.get("id", "")), data.get("exit"), data.get("output"),
                            data.get("seconds"))
         return {"ok": ok}
+
+    @app.get("/api/tunnel/{tid}/down")
+    async def tunnel_down(tid: str, authorization: str = Header(default="")):
+        mid = _machine(authorization)
+        tun = tunnels.get(tid, mid) if tunnels else None
+        if tun is None:
+            raise HTTPException(404, "no such tunnel")
+        tun.down_attached.set()
+
+        async def gen():
+            try:
+                while True:
+                    chunk = await tun.to_machine.get()
+                    if chunk is None:
+                        return
+                    yield chunk
+            finally:
+                tun.close()
+        return StreamingResponse(gen(), media_type="application/octet-stream")
+
+    @app.post("/api/tunnel/{tid}/up")
+    async def tunnel_up(request: Request, tid: str, authorization: str = Header(default="")):
+        mid = _machine(authorization)
+        tun = tunnels.get(tid, mid) if tunnels else None
+        if tun is None:
+            raise HTTPException(404, "no such tunnel")
+        tun.up_attached.set()
+        try:
+            async for chunk in request.stream():
+                if chunk:
+                    tun.to_hub.put_nowait(chunk)
+        finally:
+            tun.close()
+        return {"ok": True}
 
     @app.post("/api/heartbeat")
     async def heartbeat(request: Request, authorization: str = Header(default="")) -> dict[str, Any]:

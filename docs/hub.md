@@ -103,6 +103,26 @@ on a machine makes its agent refuse them whatever the hub says.
 Whoever controls the hub (its host, and the Telegram account that owns the
 bot) can run commands on every machine. Protect both accordingly.
 
+### ssh into a machine
+
+On the hub host, `1cmd ssh <machine>` opens an SSH session to any machine,
+including ones behind NAT or a VPN, with no inbound port on the machine: it
+tunnels over the agent's own outbound connection to the hub. `1cmd connect
+<machine>` is the raw ProxyCommand it uses; put it in `~/.ssh/config` to use
+plain `ssh`:
+
+    Host m-*
+        ProxyCommand 1cmd connect %n
+        # the part after m- is the machine name, e.g. ssh m-hgx-a800-22
+
+The tunnel carries only bytes; the machine's own sshd still authenticates, so
+the hub needs an SSH key the machine accepts. Install one in a line:
+`.run <machine> "mkdir -p ~/.ssh && echo '<hub pubkey>' >> ~/.ssh/authorized_keys"`.
+A machine with commands turned off (`.exec <machine> off`) also refuses tunnels.
+
+The proxy listens on 127.0.0.1 only; a connection to it is already on the hub
+host, the trusted control plane.
+
 For `.join` to work the hub needs an address machines can reach, with TLS:
 
 ```toml
@@ -110,7 +130,7 @@ public_url = "https://hub.example.com"
 listen = "127.0.0.1:8787"       # default
 ```
 
-and a TLS proxy in front forwarding `/j/`, `/agent.py`, `/update.sh`, `/api/` and `/dash`, e.g. Caddy: `hub.example.com { reverse_proxy 127.0.0.1:8787 }`.
+and a TLS proxy in front forwarding `/j/`, `/agent.py`, `/update.sh`, `/api/` and `/dash` (and `/api/tunnel/` with request/response buffering off and a long read timeout), e.g. Caddy: `hub.example.com { reverse_proxy 127.0.0.1:8787 }`.
 Plain http is refused except for localhost, because the join token and the
 machine secret travel over this address.
 

@@ -18,6 +18,7 @@ State: ~/.1cmd/agent.json (mode 600) holds the hub URL and this machine's secret
 """
 import glob
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -31,12 +32,13 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.4"
+VERSION = "0.5"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
 MAX_PARALLEL = 4
 _jobs_running = 0
+_tunnels_open = 0
 _jobs_lock = threading.Lock()
 INVENTORY_EVERY = 3600      # resend inventory at least this often (seconds)
 
@@ -308,6 +310,89 @@ def _do_job(st, auth, job):
             _jobs_running -= 1
 
 
+def _hub_conn(hub, timeout):
+    u = urllib.parse.urlsplit(hub)
+    if u.scheme == "https":
+        import ssl
+        return http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout,
+                                           context=ssl.create_default_context())
+    return http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+
+
+def _tunnel(st, auth, req):
+    """Bridge a local port to the hub for one connection (e.g. ssh to 127.0.0.1:22)."""
+    global _tunnels_open
+    tid, port = req.get("id"), int(req.get("port", 22))
+    base = urllib.parse.urlsplit(st["hub"]).path.rstrip("/")
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    except OSError:
+        return
+    down = _hub_conn(st["hub"], 3600)
+    up = _hub_conn(st["hub"], 3600)
+    closed = threading.Event()
+
+    def shut():
+        closed.set()
+        for c in (sock,):
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def to_sock():
+        # GET /down: hub -> machine bytes, written to the local port.
+        try:
+            down.request("GET", base + "/api/tunnel/%s/down" % tid, headers={"Authorization": "Bearer " + auth})
+            resp = down.getresponse()
+            if resp.status != 200:
+                return
+            while not closed.is_set():
+                chunk = resp.read1(65536)
+                if not chunk:
+                    return
+                sock.sendall(chunk)
+        except (OSError, http.client.HTTPException):
+            return
+        finally:
+            shut()
+
+    def to_hub():
+        # POST /up (chunked): machine -> hub bytes, read from the local port.
+        try:
+            up.putrequest("POST", base + "/api/tunnel/%s/up" % tid, skip_accept_encoding=True)
+            up.putheader("Authorization", "Bearer " + auth)
+            up.putheader("Transfer-Encoding", "chunked")
+            up.endheaders()
+            while not closed.is_set():
+                data = sock.recv(65536)
+                if not data:
+                    break
+                up.send(b"%x\r\n%s\r\n" % (len(data), data))
+            up.send(b"0\r\n\r\n")
+            up.getresponse().read()
+        except (OSError, http.client.HTTPException):
+            return
+        finally:
+            shut()
+
+    with _jobs_lock:
+        _tunnels_open += 1
+    try:
+        t = threading.Thread(target=to_sock, daemon=True)
+        t.start()
+        to_hub()
+        t.join(5)
+    finally:
+        for c in (down, up, sock):
+            try:
+                c.close()
+            except OSError:
+                pass
+        with _jobs_lock:
+            _tunnels_open -= 1
+
+
 def _job_loop(st, auth):
     """Hold a long poll open to the hub and run what it hands back."""
     global _jobs_running
@@ -326,6 +411,9 @@ def _job_loop(st, auth):
                 with _jobs_lock:
                     _jobs_running += 1
                 threading.Thread(target=_do_job, args=(st, auth, job), daemon=True).start()
+            tun = resp.get("tunnel")
+            if tun:
+                threading.Thread(target=_tunnel, args=(st, auth, tun), daemon=True).start()
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 return
@@ -384,7 +472,7 @@ def cmd_run(once=False):
             interval = max(5, min(int(resp.get("interval", 30)), 600))
             backoff = 5
             wait = interval
-            if not once and _jobs_running == 0:      # never swap the agent under a running command
+            if not once and _jobs_running == 0 and _tunnels_open == 0:  # not while busy
                 _maybe_update(st["hub"], resp.get("agent_sha256"))
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):

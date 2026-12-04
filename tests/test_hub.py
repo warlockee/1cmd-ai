@@ -613,18 +613,25 @@ def live_hub(tmp_path):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
+    with socket.socket() as s2:
+        s2.bind(("127.0.0.1", 0))
+        pport = s2.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
     from onecmd.hub.jobs import Broker
+    from onecmd.hub.tunnel import Tunnels
     reg = Registry(str(tmp_path / "m.sqlite"))
     store = Store(str(tmp_path / "s.sqlite"))
     broker = Broker()
+    tunnels = Tunnels(broker)
     hub = Hub(store, Supervisor((), "claude", store), "claude", owner_id=1,
               registry=reg, public_url=url, broker=broker)
     conn = FakeConnector()
+    conn.proxy_port = pport
     hub.bind(conn)
     store.set("hub.chat_id", "1")
     server = uvicorn.Server(uvicorn.Config(
-        create_app(reg, url, on_joined=hub.on_machine_joined, broker=broker, poll_hold=2.0),
+        create_app(reg, url, on_joined=hub.on_machine_joined, broker=broker, poll_hold=2.0,
+                   tunnels=tunnels, proxy_host="127.0.0.1", proxy_port=pport),
         host="127.0.0.1", port=port, log_level="error"))
     thread = threading.Thread(target=lambda: asyncio.run(server.serve()), daemon=True)
     thread.start()
@@ -1253,3 +1260,67 @@ async def test_api_poll_requires_a_known_approved_machine(live_hub):
     reg.approve(m.name)
     status, body, _ = await get(url + "/api/poll", method="POST", data=b"{}", headers=auth)
     assert json.loads(body)["job"]["cmd"] == "echo should-not-run"
+
+
+async def test_ssh_tunnel_end_to_end(live_hub, tmp_path):
+    """A raw client through the proxy reaches a port on the machine, both ways."""
+    import asyncio
+
+    hub, conn, reg, url = live_hub
+    pport = conn.proxy_port
+
+    # Stand in for sshd: an echo server bound to loopback on the "machine".
+    async def echo(reader, writer):
+        try:
+            while True:
+                data = await reader.read(4096)
+                if not data:
+                    break
+                writer.write(data)      # echo raw; the tunnel must preserve bytes exactly
+                await writer.drain()
+        except OSError:
+            pass
+        finally:
+            writer.close()
+    svc = await asyncio.start_server(echo, "127.0.0.1", 0)
+    svc_port = svc.sockets[0].getsockname()[1]
+    asyncio.create_task(svc.serve_forever())
+
+    await hub.on_message(conn, "1", "1", ".join")
+    line = conn.sent[-1][1].split("<code>")[1].split("</code>")[0]
+    proc, env = await asyncio.to_thread(_join_machine, url, line, tmp_path / "m")
+    try:
+        assert await asyncio.to_thread(_wait, lambda: hub._broker.listening(reg.list()[0].id), 15)
+        name = reg.list()[0].name
+
+        async def through_proxy(name, port, payload):
+            r, w = await asyncio.open_connection("127.0.0.1", pport)
+            w.write(f"{name} {port}\n".encode())
+            await w.drain()
+            w.write(payload)
+            await w.drain()
+            got = b""
+            while len(got) < len(payload):
+                b = await asyncio.wait_for(r.read(65536), 15)
+                if not b:
+                    break
+                got += b
+            w.close()
+            return got
+
+        assert await through_proxy(name, svc_port, b"hello ssh") == b"hello ssh"
+        big = bytes(range(256)) * 400          # 100 KB, many chunks each way
+        assert await through_proxy(name, svc_port, big) == big
+
+        # Turned off: the proxy refuses with a status line, nothing reaches the port.
+        await hub.on_message(conn, "1", "1", f".exec {name} off")
+        r, w = await asyncio.open_connection("127.0.0.1", pport)
+        w.write(f"{name} {svc_port}\n".encode())
+        await w.drain()
+        first = await asyncio.wait_for(r.read(4096), 10)
+        assert first.startswith(b"\x00onecmd:") and b"turned off" in first
+        w.close()
+    finally:
+        proc.terminate()
+        proc.wait(10)
+        svc.close()

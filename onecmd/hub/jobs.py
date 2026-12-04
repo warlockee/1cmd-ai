@@ -36,6 +36,7 @@ class Broker:
         self._clock = clock
         self._lock = threading.Lock()
         self._queues: dict[str, deque[dict[str, Any]]] = {}
+        self._tunnels: dict[str, deque[dict[str, Any]]] = {}
         self._waiting: dict[str, tuple[str, Future]] = {}      # job id -> (machine id, future)
         self._last_poll: dict[str, float] = {}
 
@@ -56,11 +57,20 @@ class Broker:
             self._waiting[job["id"]] = (mid, fut)
         return fut
 
+    def request_tunnel(self, mid: str, info: dict[str, Any]) -> None:
+        with self._lock:
+            self._tunnels.setdefault(mid, deque()).append(info)
+
     def take(self, mid: str) -> dict[str, Any] | None:
         """Called from the agent's poll: next job for this machine, if any."""
         with self._lock:
             self._last_poll[mid] = self._clock()
             q = self._queues.get(mid)
+            return q.popleft() if q else None
+
+    def take_tunnel(self, mid: str) -> dict[str, Any] | None:
+        with self._lock:
+            q = self._tunnels.get(mid)
             return q.popleft() if q else None
 
     def finish(self, mid: str, job_id: str, exit_code: Any, output: Any, seconds: Any) -> bool:
@@ -95,4 +105,5 @@ class Broker:
     def drop_machine(self, mid: str) -> None:
         with self._lock:
             self._queues.pop(mid, None)
+            self._tunnels.pop(mid, None)
             self._last_poll.pop(mid, None)
