@@ -16,6 +16,7 @@ Commands (owner only):
   .dash [signout]    link to the resource dashboard in a browser
   .machines          machines that have joined
   .rename <machine> <new name>
+  .label <machine> <label>...   /  .unlabel <machine> <label>...
   .forget <machine>  remove a machine
   .restart <name>    restart one Remote Control session
   .screen <name>     show what is on that session's screen (also: login)
@@ -60,6 +61,8 @@ HELP = (
     ".dash — open the resource dashboard in a browser\n"
     ".machines — machines in this hub\n"
     ".rename <machine> <new name> — rename a machine\n"
+    ".label <machine> <label>... — tag a machine (e.g. company); .unlabel removes\n"
+    ".machines <label> — only machines with that label\n"
     ".forget <machine> — remove a machine\n"
     ".add <name> <folder> — new session in that folder\n"
     ".remove <name> — stop and forget a session\n"
@@ -219,7 +222,19 @@ class Hub:
                                 f"The link works once, for {DASH_TOKEN_TTL // 60} minutes; "
                                 "do not forward it. .dash signout ends every session.")
         elif cmd == ".machines":
-            await self._say(connector, chat_id, self._format_machines())
+            await self._say(connector, chat_id, html.escape(self._format_machines(rest.strip().lower())))
+        elif cmd in (".label", ".unlabel"):
+            parts = rest.split()
+            if self._registry is None or len(parts) < 2:
+                await self._say(connector, chat_id, f"Usage: {cmd} <machine> <label> [label...]")
+                return
+            result = (self._registry.label(parts[0], add=parts[1:]) if cmd == ".label"
+                      else self._registry.label(parts[0], remove=parts[1:]))
+            if isinstance(result, str):
+                await self._say(connector, chat_id, result)
+            else:
+                await self._say(connector, chat_id, html.escape(
+                    f"{parts[0]}: " + (", ".join(result) if result else "no labels")))
         elif cmd == ".rename":
             old, _, new = rest.partition(" ")
             new = new.strip().lower()
@@ -337,8 +352,12 @@ class Hub:
     def bind(self, connector: Any) -> None:
         self._connector = connector
 
-    def _format_machines(self) -> str:
+    def _format_machines(self, label: str = "") -> str:
         machines = self._registry.list() if self._registry else []
+        if label:
+            machines = [m for m in machines if label in m.labels]
+            if not machines:
+                return f"No machines labelled {label}."
         waiting = self._registry.list(pending=True) if self._registry else []
         tail = "".join(f"\n{m.name} — waiting for your approval (.approve {m.name})" for m in waiting)
         if not machines:
@@ -348,7 +367,8 @@ class Hub:
         for m in machines:
             state = "online" if m.online(now) else f"offline, last seen {_fmt_duration(now - m.last_seen)} ago"
             usage = summarize_usage(m.metrics) if m.online(now) else ""
-            lines.append(f"{m.name} — {state}\n  {summarize(m.inventory)}"
+            tags = f"  [{', '.join(m.labels)}]" if m.labels else ""
+            lines.append(f"{m.name}{tags} — {state}\n  {summarize(m.inventory)}"
                          + (f"\n  now: {usage}" if usage else ""))
         return "\n".join(lines) + tail
 

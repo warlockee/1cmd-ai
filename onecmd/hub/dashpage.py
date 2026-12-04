@@ -59,9 +59,15 @@ h1{font-size:18px;margin:0;font-weight:600}
 .gpu2{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .note{color:var(--ink2);font-size:12px;margin-top:8px}
 code{font:12px ui-monospace,Menlo,monospace;background:var(--plane);padding:2px 4px;border-radius:4px;overflow-wrap:anywhere}
+.filters{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.chip{font:inherit;font-size:12px;padding:3px 10px;border-radius:999px;border:0;box-shadow:0 0 0 1px var(--ring);background:var(--surface);color:var(--ink2);cursor:pointer}
+.chip[aria-pressed="true"]{background:var(--ink);color:var(--surface)}
+.tags{display:flex;gap:4px;flex-wrap:wrap;margin:0 0 8px}
+.tag{font-size:11px;padding:1px 7px;border-radius:999px;box-shadow:0 0 0 1px var(--ring);color:var(--ink2)}
 .empty{color:var(--ink2);padding:32px 0;text-align:center}
 </style></head><body><main>
 <header><h1>Machines</h1><span id="stamp"></span></header>
+<nav class="filters" id="filters" aria-label="Filter by label"></nav>
 <section class="kpis" id="kpis"></section>
 <section class="grid" id="grid"></section>
 </main>
@@ -83,6 +89,7 @@ function card(m,updateCmd){const c=$("article","card"+(m.online?" on":" off"));
   const top=$("div","top");top.append($("span","name",m.name));
   const st=$("span","state");st.append($("span","dot"),document.createTextNode(m.online?"online":"offline · last seen "+ago(m.last_seen_ago)+" ago"));
   top.append(st);c.append(top,$("div","hw",hw(m.inventory||{})));
+  if((m.labels||[]).length){const t=$("div","tags");m.labels.forEach(l=>t.append($("span","tag",l)));c.append(t)}
   const u=m.metrics;
   if(!u){const n=$("div","note");n.append(document.createTextNode("No live usage yet. Update its agent once: "),$("code",null,updateCmd));c.append(n);return c}
   const dp=pct(u.disk_used_gb,u.disk_total_gb),mp=pct(u.mem_used_mb,u.mem_total_mb);
@@ -103,20 +110,27 @@ function card(m,updateCmd){const c=$("article","card"+(m.online?" on":" off"));
       const tip="GPU "+x.index+": "+x.util+"% compute, "+gb(x.mem_used_mb||0)+" of "+gb(x.mem_total_mb||0)+" GB memory"+(x.temp_c!=null?", "+x.temp_c+"°C":"");
       k.title=two.title=f.title=tip;rows.append(k,two,f)})}
   c.append(rows);return c}
-function render(d){
-  const ms=d.machines,on=ms.filter(m=>m.online);let gt=0,gbusy=0,vu=0,vt=0,alerts=0;
+let pick=localStorage.getItem("label")||"",last=null;
+function filters(d){const all=[...new Set(d.machines.flatMap(m=>m.labels||[]))].sort();
+  if(pick&&pick!=="-"&&!all.includes(pick))pick="";
+  const f=document.getElementById("filters");if(!all.length){f.replaceChildren();return}
+  const mk=(text,val)=>{const b=$("button","chip",text);b.setAttribute("aria-pressed",String(pick===val));
+    b.onclick=()=>{pick=val;localStorage.setItem("label",val);render(last)};return b};
+  f.replaceChildren(mk("All",""),...all.map(l=>mk(l,l)),mk("Unlabelled","-"))}
+function render(d){last=d;filters(d);
+  const ms=d.machines.filter(m=>!pick||(pick==="-"?!(m.labels||[]).length:(m.labels||[]).includes(pick))),on=ms.filter(m=>m.online);let gt=0,gbusy=0,vu=0,vt=0,alerts=0;
   ms.forEach(m=>{const inv=m.inventory||{};const u=m.online?m.metrics:null;
     if(u&&u.gpus&&u.gpus.length){u.gpus.forEach(x=>{gt++;const vp=pct(x.mem_used_mb,x.mem_total_mb)||0;if((x.util||0)>=10||vp>=10)gbusy++;vu+=x.mem_used_mb||0;vt+=x.mem_total_mb||0})}
     else gt+=(inv.gpus||[]).length;
     if(u){const dp=pct(u.disk_used_gb,u.disk_total_gb);if(dp!=null&&dp>=90)alerts++}
     if(!m.online)alerts++});
   const k=document.getElementById("kpis");k.replaceChildren(
-    tile("Machines online",on.length+" / "+ms.length,d.pending?d.pending+" waiting for approval":""),
+    tile("Machines online",on.length+" / "+ms.length,pick?(pick==="-"?"unlabelled":"label: "+pick):(d.pending?d.pending+" waiting for approval":"")),
     tile("GPUs in use",gbusy+" / "+gt,gt?(gt-gbusy)+" free":"no GPUs"),
     tile("GPU memory",vt?gb(vu)+" / "+gb(vt)+" GB":"–",vt?pct(vu,vt)+"% used":""),
     tile("Needs attention",String(alerts),alerts?"offline or disk almost full":"all clear"));
   const g=document.getElementById("grid");
-  if(!ms.length){g.replaceChildren($("div","empty","No machines yet. Send .join or .invite to your bot."));return}
+  if(!ms.length){g.replaceChildren($("div","empty",d.machines.length?"No machines with this label.":"No machines yet. Send .join or .invite to your bot."));return}
   g.replaceChildren(...ms.map(m=>card(m,d.update_cmd)));
   document.getElementById("stamp").textContent="updated "+new Date().toLocaleTimeString()}
 async function tick(){try{const r=await fetch("/dash/data",{cache:"no-store"});

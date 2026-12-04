@@ -180,7 +180,7 @@ def create_app(registry: Registry, public_url: str,
         machines = [{"name": m.name, "online": m.online(now),
                      "last_seen_ago": max(0, round(now - m.last_seen)),
                      "inventory": {k: m.inventory.get(k) for k in ("gpus", "cpus", "mem_mb", "os", "docker")},
-                     "metrics": m.metrics} for m in registry.list()]
+                     "labels": list(m.labels), "metrics": m.metrics} for m in registry.list()]
         return JSONResponse({"machines": machines, "pending": len(registry.list(pending=True)),
                              "update_cmd": update_cmd}, headers=_NO_STORE)
 

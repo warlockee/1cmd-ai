@@ -1051,3 +1051,30 @@ def test_agent_refuses_update_with_wrong_checksum(tmp_path, monkeypatch):
     monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: Resp())
     mod._maybe_update("https://hub.example", "0" * 64)                # hash of something else
     assert target.read_text() == "# installed\n"
+
+
+async def test_labels(tmp_path):
+    reg = Registry(str(tmp_path / "m.sqlite"))
+    store = Store(str(tmp_path / "s.sqlite"))
+    hub = Hub(store, Supervisor((), "claude", store), "claude", owner_id=1, registry=reg,
+              public_url="https://h.example")
+    c = FakeConnector()
+    reg.join(reg.new_token(), INV)
+    reg.join(reg.new_token(), {"hostname": "home-pc"})
+    await hub.on_message(c, "1", "1", ".label gpu-box Company 公司 gpu company")
+    assert c.sent[-1][1] == "gpu-box: company, 公司, gpu"                 # lowercased, no duplicates
+    await hub.on_message(c, "1", "1", ".unlabel gpu-box gpu nothere")
+    assert c.sent[-1][1] == "gpu-box: company, 公司"
+    assert Registry(str(tmp_path / "m.sqlite")).list()[0].labels == ("company", "公司")   # persisted
+    for bad, why in ((".label gpu-box bad/label", "letters, digits"), (".label nope x", "No machine"),
+                     (".label gpu-box", "Usage"), (".label gpu-box a b c d e f g", "at most")):
+        await hub.on_message(c, "1", "1", bad)
+        assert why in c.sent[-1][1]
+    await hub.on_message(c, "1", "1", ".machines")
+    assert "gpu-box  [company, 公司] — online" in c.sent[-1][1] and "home-pc — online" in c.sent[-1][1]
+    await hub.on_message(c, "1", "1", ".machines COMPANY")
+    assert "gpu-box" in c.sent[-1][1] and "home-pc" not in c.sent[-1][1]
+    await hub.on_message(c, "1", "1", ".machines nothing")
+    assert c.sent[-1][1] == "No machines labelled nothing."
+    await hub.on_message(c, "1", "1", ".rename gpu-box g1")
+    assert reg.list()[0].labels == ("company", "公司")                    # labels follow a rename

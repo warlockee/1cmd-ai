@@ -115,6 +115,7 @@ machine secret travel over this address.
 | `.dash` / `.dash signout` | Sign-in link for the web dashboard; end all browser sessions |
 | `.machines` | Machines in this hub, online state, hardware |
 | `.rename <machine> <new name>` | Rename a machine |
+| `.label <machine> <label>...` / `.unlabel ...` | Group machines (e.g. `company`, `home`); `.machines <label>` and the dashboard filter by label |
 | `.forget <machine>` | Remove a machine |
 | `.add <name> <folder>` | New session in that folder |
 | `.remove <name>` | Stop and forget a session added with `.add` (folder untouched) |

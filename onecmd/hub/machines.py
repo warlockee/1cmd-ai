@@ -31,6 +31,8 @@ CODE_LEN = 5
 FAIL_WINDOW = 15 * 60
 FAILS_PER_ORIGIN = 10         # wrong codes from one address per window
 FAILS_TOTAL = 200             # wrong codes from everyone per window
+_VALID_LABEL = re.compile(r"^[\w-]{1,20}$")      # letters of any script, digits, _ and -
+MAX_LABELS = 8
 _VALID_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,27}$")
 _NAME_OK = re.compile(r"[^a-z0-9-]+")
 
@@ -88,6 +90,7 @@ class Machine:
     approved: bool = True
     origin: str = ""              # address the join request came from
     metrics: dict[str, Any] | None = None   # latest usage the agent reported
+    labels: tuple[str, ...] = ()            # owner-assigned groups, e.g. "company"
 
     def online(self, now: float) -> bool:
         return now - self.last_seen <= ONLINE_WITHIN
@@ -166,6 +169,8 @@ class Registry:
         if "approved" not in cols:
             self._conn.execute("ALTER TABLE machines ADD COLUMN approved INTEGER NOT NULL DEFAULT 1")
             self._conn.execute("ALTER TABLE machines ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
+        if "labels" not in cols:
+            self._conn.execute("ALTER TABLE machines ADD COLUMN labels TEXT NOT NULL DEFAULT '[]'")
         if "metrics" not in cols:
             self._conn.execute("ALTER TABLE machines ADD COLUMN metrics TEXT")
         self._conn.executescript(
@@ -356,11 +361,11 @@ class Registry:
         """Machines in the fleet; with *pending*, the ones waiting for approval instead."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, name, joined_at, last_seen, inventory, approved, origin, metrics"
+                "SELECT id, name, joined_at, last_seen, inventory, approved, origin, metrics, labels"
                 " FROM machines WHERE approved = ? ORDER BY name", (0 if pending else 1,)
             ).fetchall()
         out = []
-        for mid, name, joined, seen, inv, approved, origin, met in rows:
+        for mid, name, joined, seen, inv, approved, origin, met, lab in rows:
             try:
                 data = json.loads(inv or "{}")
             except ValueError:
@@ -369,9 +374,37 @@ class Registry:
                 usage = json.loads(met) if met else None
             except ValueError:
                 usage = None
+            try:
+                labels = tuple(x for x in json.loads(lab or "[]") if isinstance(x, str))
+            except ValueError:
+                labels = ()
             out.append(Machine(mid, name, joined, seen, data, bool(approved), origin,
-                               usage if isinstance(usage, dict) else None))
+                               usage if isinstance(usage, dict) else None, labels))
         return out
+
+    def label(self, name: str, add: list[str] = (), remove: list[str] = ()) -> tuple[str, ...] | str:
+        """Add/remove labels on a machine.  Returns its labels, or why not."""
+        add = [a.lower() for a in add]
+        remove = {r.lower() for r in remove}
+        for a in add:
+            if not _VALID_LABEL.match(a):
+                return f"Label {a!r}: letters, digits, - and _ only (max 20)."
+        with self._lock:
+            row = self._conn.execute("SELECT labels FROM machines WHERE name = ?", (name,)).fetchone()
+            if row is None:
+                return f"No machine named {name!r}. See .machines"
+            try:
+                current = [x for x in json.loads(row[0] or "[]") if isinstance(x, str)]
+            except ValueError:
+                current = []
+            labels = [x for x in current if x not in remove]
+            labels += [a for a in dict.fromkeys(add) if a not in labels]
+            if len(labels) > MAX_LABELS:
+                return f"A machine can have at most {MAX_LABELS} labels."
+            self._conn.execute("UPDATE machines SET labels = ? WHERE name = ?",
+                               (json.dumps(labels, ensure_ascii=False), name))
+            self._conn.commit()
+        return tuple(labels)
 
     def rename(self, old: str, new: str) -> str | None:
         """Rename a machine.  Returns None on success, else why not."""
