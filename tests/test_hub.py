@@ -1770,3 +1770,44 @@ async def test_running_the_join_line_twice_makes_one_machine(live_hub, tmp_path)
                                     capture_output=True, text=True, timeout=60)
         assert r.returncode == 0, r.stderr
     assert len(reg.list()) == 1
+
+
+def test_machine_uid_reuses_the_entry_only_when_the_old_one_is_gone(tmp_path):
+    clock = Clock()
+    reg = Registry(str(tmp_path / "m.sqlite"), clock=clock)
+    inv = dict(INV, machine_uid="a" * 32)
+    m, _ = reg.join(reg.new_token(), inv)
+    assert not m.rejoined
+    reg.label(m.name, ["proj"])
+    # Still checking in: a second machine with the same uid is a clone of the disk image.
+    clone, _ = reg.join(reg.new_token(), inv)
+    assert clone.id != m.id and not clone.rejoined and len(reg.list()) == 2
+    reg.forget(clone.name)
+    # Gone quiet (reinstalled, ~/.1cmd wiped): the same uid comes back to its entry.
+    clock.t += 600
+    back, secret = reg.join(reg.new_token(), inv)
+    assert back.rejoined and (back.id, back.name) == (m.id, m.name)
+    assert len(reg.list()) == 1 and reg.list()[0].labels == ("proj",)
+    assert reg.authenticate(f"{m.id}.{secret}") == m.id
+    # No uid, or a different one: a new machine.
+    clock.t += 600
+    assert reg.join(reg.new_token(), INV)[0].id != m.id
+    assert reg.join(reg.new_token(), dict(INV, machine_uid="b" * 32))[0].id != m.id
+
+
+async def test_rejoin_is_announced_as_the_same_machine(live_hub, tmp_path):
+    import asyncio
+    hub, conn, reg, url = live_hub
+    home = tmp_path / "m"
+    home.mkdir()
+    env = {"HOME": str(home), "PATH": os.environ["PATH"], "ONECMD_NO_SERVICE": "1"}
+    outs = []
+    for _ in range(2):
+        await hub.on_message(conn, "1", "1", ".join")
+        line = conn.sent[-1][1].split("<code>")[1].split("</code>")[0]
+        r = await asyncio.to_thread(subprocess.run, ["sh", "-c", line], env=env,
+                                    capture_output=True, text=True, timeout=60)
+        outs.append(r.stdout)
+    assert "already known" not in outs[0] and "already known to the hub" in outs[1]
+    assert _wait(lambda: any("joined again (same machine" in t for _, t in conn.sent))
+    assert len(reg.list()) == 1

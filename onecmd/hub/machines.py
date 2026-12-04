@@ -135,6 +135,7 @@ class Machine:
     metrics: dict[str, Any] | None = None   # latest usage the agent reported
     labels: tuple[str, ...] = ()            # owner-assigned groups, e.g. "company"
     exec_ok: bool = True                    # may the owner run commands on it from the hub
+    rejoined: bool = False                  # this join reused the machine's existing entry
 
     def online(self, now: float) -> bool:
         return now - self.last_seen <= ONLINE_WITHIN
@@ -331,9 +332,13 @@ class Registry:
         A one-time token (from .join) enrols it at once, and so does the
         standing invite key, unless invite_approval is on: then it enrols the
         machine as *pending* until the owner approves it.
-        *previous* is the 'id.secret' a machine already holds: when it is still
-        valid the machine keeps its entry (name, labels, settings) and only gets
-        a new secret, so running the join line twice does not make a duplicate.
+        One machine has one entry, however often the join line is run on it.
+        It keeps its entry (name, labels, settings) and only gets a new secret when
+          - *previous*, the 'id.secret' it already holds, is still valid, or
+          - its machine_uid matches an entry that is not checking in any more
+            (credentials lost: reinstall, wiped ~/.1cmd).  An entry with that uid
+            that is still checking in is a different machine made from the same
+            disk image, so then a new entry is added.
         Returns (machine, secret); None if the token is not accepted; "full"
         if too many requests are already waiting.
         """
@@ -358,20 +363,36 @@ class Registry:
                 if waiting >= MAX_PENDING:
                     self._conn.commit()
                     return "full"
+            same = None                       # (id, name, joined_at, approved) of this machine's entry
             old_id, _, old_secret = (previous or "").partition(".")
             if old_id and old_secret:
                 row = self._conn.execute(
                     "SELECT secret_hash, name, joined_at, approved FROM machines WHERE id = ?",
                     (old_id,)).fetchone()
                 if row and hmac.compare_digest(row[0], _digest(old_secret)):
-                    secret = secrets.token_urlsafe(32)
-                    approved = bool(row[3]) or approved
-                    self._conn.execute(
-                        "UPDATE machines SET secret_hash = ?, last_seen = ?, inventory = ?,"
-                        " approved = ?, origin = ? WHERE id = ?",
-                        (_digest(secret), now, json.dumps(inventory), int(approved), origin[:64], old_id))
-                    self._conn.commit()
-                    return Machine(old_id, row[1], row[2], now, inventory, approved, origin[:64]), secret
+                    same = (old_id, row[1], row[2], row[3])
+            uid = inventory.get("machine_uid")
+            if same is None and isinstance(uid, str) and len(uid) >= 16:
+                for rid, rname, rjoined, rapproved, rseen, rinv in self._conn.execute(
+                        "SELECT id, name, joined_at, approved, last_seen, inventory FROM machines"
+                        " ORDER BY last_seen DESC"):
+                    try:
+                        known = json.loads(rinv or "{}").get("machine_uid")
+                    except ValueError:
+                        continue
+                    if known == uid and now - rseen > ONLINE_WITHIN:
+                        same = (rid, rname, rjoined, rapproved)
+                        break
+            if same is not None:
+                secret = secrets.token_urlsafe(32)
+                approved = bool(same[3]) or approved
+                self._conn.execute(
+                    "UPDATE machines SET secret_hash = ?, last_seen = ?, inventory = ?,"
+                    " approved = ?, origin = ? WHERE id = ?",
+                    (_digest(secret), now, json.dumps(inventory), int(approved), origin[:64], same[0]))
+                self._conn.commit()
+                return Machine(same[0], same[1], same[2], now, inventory, approved, origin[:64],
+                               rejoined=True), secret
             base = auto_name(inventory)
             taken = {r[0] for r in self._conn.execute("SELECT name FROM machines")}
             name, n = base, 1

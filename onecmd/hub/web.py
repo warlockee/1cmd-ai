@@ -301,7 +301,7 @@ def create_app(registry: Registry, public_url: str,
         machine, secret = result
         if on_joined:
             await on_joined(machine)
-        return {"id": machine.id, "secret": secret, "name": machine.name,
+        return {"id": machine.id, "secret": secret, "name": machine.name, "rejoined": machine.rejoined,
                 "pending": not machine.approved, "interval": HEARTBEAT_INTERVAL}
 
     def _machine(authorization: str) -> str:

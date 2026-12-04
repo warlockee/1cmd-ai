@@ -72,6 +72,15 @@ The machine only makes outbound HTTPS calls to the hub. It keeps a secret of
 its own in `~/.1cmd/agent.json`; the hub stores only a digest of it. The bot
 tells you when a machine stops checking in and when it comes back.
 
+### One machine, one entry
+
+Running a join line again on a machine that is already in does not add a second
+one: it keeps its entry, name and labels, and the bot says it joined again. The
+hub recognises a machine by the credential it already holds, or, if that was lost
+(reinstall, `~/.1cmd` deleted), by a hash of its OS machine id once the old entry
+has stopped checking in. Two live machines made from the same disk image share
+that id and are kept apart.
+
 ### One line for every machine
 
 `.invite` gives a reusable line: every machine that runs it joins straight away,

@@ -32,7 +32,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.7"
+VERSION = "0.8"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -112,6 +112,19 @@ def _cloud_region():
     return _region
 
 
+def _machine_uid():
+    """A stable id for this machine: a hash of the OS machine id, never the id itself."""
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(path) as f:
+                raw = f.read().strip()
+        except OSError:
+            continue
+        if raw:
+            return hashlib.sha256(("1cmd:" + raw).encode()).hexdigest()[:32]
+    return ""
+
+
 def inventory():
     try:
         disk = shutil.disk_usage(os.path.expanduser("~"))
@@ -133,6 +146,7 @@ def inventory():
         "user": os.environ.get("USER") or os.environ.get("LOGNAME") or "",
         "agent": VERSION,
         "cloud_region": _cloud_region(),
+        "machine_uid": _machine_uid(),
     }
 
 
@@ -475,7 +489,8 @@ def cmd_join(hub, token):
     if resp.get("pending"):
         print("asked to join as %s; waiting for the hub owner to approve" % resp["name"])
     else:
-        print("joined as %s" % resp["name"])
+        print("joined as %s" % resp["name"]
+              + (" (this machine was already known to the hub; it keeps its entry)" if resp.get("rejoined") else ""))
     return 0
 
 

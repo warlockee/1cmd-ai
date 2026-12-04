@@ -552,7 +552,9 @@ class Hub:
         self._was_online[machine.name] = True
         if chat_id and self._connector is not None:
             await self._say(self._connector, chat_id,
-                            f"{machine.name} joined.\n{summarize(machine.inventory)}")
+                            (f"{machine.name} joined again (same machine, same entry)."
+                             if machine.rejoined else f"{machine.name} joined.")
+                            + f"\n{summarize(machine.inventory)}")
 
     def machine_notices(self) -> list[str]:
         """Messages for machines that went offline or came back since last call."""
