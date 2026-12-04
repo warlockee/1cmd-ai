@@ -288,8 +288,9 @@ def test_supervisor_starts_and_restarts_with_continue(fake, monkeypatch):
     clock.t += 60
     events = sup.tick()
     assert len(events) == 1 and "a had stopped" in events[0] and "same conversation" in events[0]
-    assert _wait(lambda: _alive("a"))
-    assert (fake / "rc_calls").read_text().splitlines()[-1].endswith("--name a --continue")
+    calls = lambda: (fake / "rc_calls").read_text().splitlines()
+    assert _wait(lambda: len(calls()) == 3), calls()           # a, b, then a again
+    assert calls()[-1].endswith("--name a --continue")
     assert _alive("b")
 
 
@@ -302,8 +303,9 @@ def test_supervisor_falls_back_when_continue_fails(fake):
     assert _wait(lambda: (st := tmuxctl.state(tmux_name("a"))) is not None and st.dead)
     clock.t += 5
     assert sup.tick() == []                               # silent fresh start
-    assert _wait(lambda: _alive("a"))
-    calls = (fake / "rc_calls").read_text().splitlines()
+    log = fake / "rc_calls"
+    assert _wait(lambda: log.exists() and len(log.read_text().splitlines()) == 2)
+    calls = log.read_text().splitlines()
     assert calls[0].endswith("--continue") and not calls[1].endswith("--continue")
 
 
