@@ -914,3 +914,140 @@ async def test_rename_machine(tmp_path):
         assert why in c.sent[-1][1]
     clock.t += 400                                                 # offline notice uses the new name
     assert sorted(hub.machine_notices())[0].startswith("gpu-6000 went offline")
+
+
+# -- usage metrics, dashboard, agent self-update ---------------------------------
+
+MET = {"cpu": 12.4, "mem_used_mb": 200000, "mem_total_mb": 515000, "disk_used_gb": 870, "disk_total_gb": 900,
+       "gpus": [{"index": 0, "util": 96, "mem_used_mb": 70000, "mem_total_mb": 81920, "temp_c": 71},
+                {"index": 1, "util": 0, "mem_used_mb": 12, "mem_total_mb": 81920, "temp_c": 30}]}
+
+
+def test_summarize_usage():
+    from onecmd.hub.machines import summarize_usage
+    assert summarize_usage(MET) == "GPU 1/2 busy · CPU 12% · RAM 39% · disk 97% (!)"
+    assert summarize_usage(None) == "" and summarize_usage({"gpus": "junk", "cpu": "x"}) == ""
+
+
+def _http(url, method="GET", data=None, headers=None):
+    import urllib.error, urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    req = urllib.request.Request(url, method=method, data=data, headers=headers or {})
+    try:
+        r = urllib.request.build_opener(NoRedirect).open(req, timeout=10)
+        return r.status, r.read().decode(), r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(), e.headers
+
+
+async def test_dashboard_sign_in_and_data(live_hub):
+    import asyncio, json
+    hub, conn, reg, url = live_hub
+    get = lambda *a, **k: asyncio.to_thread(_http, *a, **k)
+
+    assert (await get(url + "/dash"))[0] == 401
+    assert (await get(url + "/dash/data"))[0] == 401
+    assert (await get(url + "/dash/data", headers={"Cookie": "onecmd_dash=made-up"}))[0] == 401
+
+    await hub.on_message(conn, "1", "1", ".dash")
+    link = conn.sent[-1][1].split("\n")[0]
+    assert link.startswith(url + "/dash/login/")
+    # Fetching the link (as a link previewer would) signs nobody in and does not use it up.
+    status, body, headers = await get(link)
+    assert status == 200 and "set-cookie" not in {k.lower() for k in headers.keys()}
+    status, _, headers = await get(link, method="POST", data=b"")
+    assert status == 303 and headers["Location"] == "/dash"
+    cookie = headers["Set-Cookie"]
+    assert "HttpOnly" in cookie and "SameSite=lax" in cookie and "Path=/dash" in cookie
+    sid = cookie.split(";")[0]
+    assert (await get(link, method="POST", data=b""))[0] == 403          # one use
+    assert (await get(link))[0] == 403
+
+    m, secret = reg.join(reg.new_token(), INV)
+    status, _, _ = await get(url + "/api/heartbeat", method="POST",
+                             data=json.dumps({"metrics": MET}).encode(),
+                             headers={"Content-Type": "application/json",
+                                      "Authorization": f"Bearer {m.id}.{secret}"})
+    assert status == 200
+    status, page, headers = await get(url + "/dash", headers={"Cookie": sid})
+    assert status == 200 and "Machines" in page and headers["Cache-Control"] == "no-store"
+    assert "innerHTML" not in page                                       # machine text is never parsed as HTML
+    status, body, _ = await get(url + "/dash/data", headers={"Cookie": sid})
+    data = json.loads(body)
+    assert data["machines"][0]["name"] == "gpu-box" and data["machines"][0]["online"] is True
+    assert data["machines"][0]["metrics"]["gpus"][0]["util"] == 96
+    assert "secret" not in body and m.id not in body                     # nothing sensitive leaves
+
+    await hub.on_message(conn, "1", "1", ".machines")
+    assert "now: GPU 1/2 busy" in conn.sent[-1][1]
+    await hub.on_message(conn, "1", "1", ".dash signout")
+    assert "Signed out 1" in conn.sent[-1][1]
+    assert (await get(url + "/dash/data", headers={"Cookie": sid}))[0] == 401
+
+
+async def test_agent_updates_itself_and_update_script(live_hub, tmp_path):
+    """An old agent file is replaced by the hub's, by checksum, and keeps its identity."""
+    import asyncio, hashlib, json
+    hub, conn, reg, url = live_hub
+    await hub.on_message(conn, "1", "1", ".join")
+    line = conn.sent[-1][1].split("<code>")[1].split("</code>")[0]
+    home = tmp_path / "m"
+    home.mkdir()
+    env = {"HOME": str(home), "PATH": os.environ["PATH"], "ONECMD_NO_SERVICE": "1"}
+    r = await asyncio.to_thread(subprocess.run, ["sh", "-c", line], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    agent = home / ".1cmd" / "agent.py"
+    current = AGENT_FILE.read_bytes()
+    before = json.loads((home / ".1cmd" / "agent.json").read_text())
+
+    # Make the installed copy "old": same code plus a marker line.
+    agent.write_bytes(current + b"\n# old build\n")
+    proc = subprocess.Popen([sys.executable, str(agent), "run"], env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        assert _wait(lambda: agent.read_bytes() == current, timeout=20)
+        assert _wait(lambda: reg.list()[0].metrics is not None, timeout=20)
+        assert proc.poll() is None                                    # same pid, re-exec'd
+    finally:
+        proc.terminate()
+        proc.wait(10)
+    assert json.loads((home / ".1cmd" / "agent.json").read_text()) == before
+    assert len(reg.list()) == 1
+
+    # update.sh: for agents too old to update themselves.
+    agent.write_text("raise SystemExit('ancient agent')\n")
+    env2 = dict(env)
+    r = await asyncio.to_thread(subprocess.run, ["sh", "-c", f"curl -fsSL {url}/update.sh | sh"],
+                                env=env2, capture_output=True, text=True, timeout=60)
+    try:
+        assert r.returncode == 0, r.stderr
+        assert agent.read_bytes() == current
+        assert hashlib.sha256(current).hexdigest()
+    finally:
+        subprocess.run(["pkill", "-f", f"{home}/.1cmd/agent.py run"])
+    r = await asyncio.to_thread(subprocess.run, ["sh", "-c", f"curl -fsSL {url}/update.sh | sh"],
+                                env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+                                capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0 and "has not joined" in r.stderr
+
+
+def test_agent_refuses_update_with_wrong_checksum(tmp_path, monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("agent_under_test", AGENT_FILE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    target = tmp_path / "agent.py"
+    target.write_text("# installed\n")
+    monkeypatch.setattr(mod, "_self_path", lambda: str(target))
+    monkeypatch.setattr(mod.os, "execv", lambda *a: (_ for _ in ()).throw(AssertionError("must not exec")))
+
+    class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1): return b"print('evil')\n"
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda *a, **k: Resp())
+    mod._maybe_update("https://hub.example", "0" * 64)                # hash of something else
+    assert target.read_text() == "# installed\n"

@@ -4,7 +4,9 @@
                        (token: one-time from .join, or the standing invite key)
   GET  /agent.py       the agent (no secrets in it)
   POST /api/join       {token, inventory} -> {id, secret, name}
-  POST /api/heartbeat  Bearer id.secret; {inventory?} -> {interval}
+  POST /api/heartbeat  Bearer id.secret; {inventory?, metrics?} -> {interval, agent_sha256}
+  GET  /update.sh      replaces the agent on an already-joined machine (keeps its identity)
+  GET  /dash           resource dashboard (owner only; sign in with the link from .dash)
 """
 from __future__ import annotations
 
@@ -14,9 +16,11 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
-from onecmd.hub.machines import HEARTBEAT_INTERVAL, GuessLimiter, Machine, Registry
+from onecmd.hub import dashpage
+from onecmd.hub.machines import (DASH_SESSION_TTL, HEARTBEAT_INTERVAL, GuessLimiter, Machine,
+                                 Registry)
 
 AGENT_FILE = Path(__file__).parent.parent / "agent" / "agent.py"
 MAX_BODY = 64 * 1024
@@ -86,6 +90,34 @@ echo "1cmd: done. This machine now reports to the hub."
 BLOCKED_SCRIPT = ("#!/bin/sh\necho '1cmd: too many wrong join codes from here. "
                   "Wait 15 minutes and try again.' >&2\nexit 1\n")
 
+UPDATE_SCRIPT = r'''#!/bin/sh
+# 1cmd: replace the agent on a machine that has already joined.  Identity is kept.
+set -eu
+HUB=__HUB__
+DIR="$HOME/.1cmd"
+[ -f "$DIR/agent.json" ] || { echo "1cmd: this machine has not joined (no $DIR/agent.json)" >&2; exit 1; }
+curl -fsSL "$HUB/agent.py" -o "$DIR/agent.py.new"
+python3 -c 'import sys; compile(open(sys.argv[1]).read(), "agent.py", "exec")' "$DIR/agent.py.new"
+mv "$DIR/agent.py.new" "$DIR/agent.py"
+PY="$(command -v python3)"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user cat onecmd-agent >/dev/null 2>&1; then
+  systemctl --user restart onecmd-agent
+elif [ "$(id -u)" = 0 ] && command -v systemctl >/dev/null 2>&1 && systemctl cat onecmd-agent >/dev/null 2>&1; then
+  systemctl restart onecmd-agent
+else
+  pkill -f "$DIR/agent.py run" 2>/dev/null || true
+  nohup "$PY" "$DIR/agent.py" run >"$DIR/agent.log" 2>&1 &
+fi
+echo "1cmd: agent updated. From now on it updates itself."
+'''
+
+COOKIE = "onecmd_dash"
+_NO_STORE = {"Cache-Control": "no-store", "X-Frame-Options": "DENY",
+             "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+             "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
+                                        "script-src 'unsafe-inline'; connect-src 'self'; "
+                                        "form-action 'self'; frame-ancestors 'none'"}
+
 EXPIRED_SCRIPT = ("#!/bin/sh\necho '1cmd: this join link has expired or was already used. "
                   "Ask the hub owner for a new one.' >&2\nexit 1\n")
 
@@ -99,6 +131,58 @@ def create_app(registry: Registry, public_url: str,
                on_joined: JoinedFn | None = None) -> FastAPI:
     app = FastAPI(title="1cmd hub", docs_url=None, redoc_url=None, openapi_url=None)
     guesses = GuessLimiter(registry._clock)
+    import hashlib
+    agent_sha = hashlib.sha256(AGENT_FILE.read_bytes()).hexdigest()
+    base = public_url.rstrip("/")
+    secure = base.startswith("https://")
+    update_cmd = f"curl -fsSL {base}/update.sh | sh"
+
+    def _signed_in(request: Request) -> bool:
+        return registry.dash_session_valid(request.cookies.get(COOKIE, ""))
+
+    def _denied(msg: str, status: int) -> HTMLResponse:
+        return HTMLResponse(dashpage.DENIED_PAGE.replace("__MSG__", msg), status_code=status,
+                            headers=_NO_STORE)
+
+    @app.get("/update.sh", response_class=PlainTextResponse)
+    async def update_script() -> str:
+        return UPDATE_SCRIPT.replace("__HUB__", shlex.quote(base))
+
+    @app.get("/dash/login/{token}")
+    async def dash_login_page(token: str) -> HTMLResponse:
+        # A GET never signs in: link previewers fetch URLs, and the token works once.
+        if not registry.dash_token_valid(token):
+            return _denied("This sign-in link has expired or was already used.", 403)
+        return HTMLResponse(dashpage.LOGIN_PAGE, headers=_NO_STORE)
+
+    @app.post("/dash/login/{token}")
+    async def dash_login(token: str):
+        sid = registry.redeem_dash_token(token)
+        if sid is None:
+            return _denied("This sign-in link has expired or was already used.", 403)
+        resp = RedirectResponse("/dash", status_code=303, headers=_NO_STORE)
+        resp.set_cookie(COOKIE, sid, max_age=DASH_SESSION_TTL, httponly=True, secure=secure,
+                        samesite="lax", path="/dash")
+        return resp
+
+    @app.get("/dash")
+    async def dash(request: Request) -> HTMLResponse:
+        if not _signed_in(request):
+            return _denied("You are not signed in.", 401)
+        return HTMLResponse(dashpage.DASH_PAGE, headers=_NO_STORE)
+
+    @app.get("/dash/data")
+    async def dash_data(request: Request):
+        from fastapi.responses import JSONResponse
+        if not _signed_in(request):
+            return JSONResponse({"detail": "signed out"}, status_code=401, headers=_NO_STORE)
+        now = registry._clock()
+        machines = [{"name": m.name, "online": m.online(now),
+                     "last_seen_ago": max(0, round(now - m.last_seen)),
+                     "inventory": {k: m.inventory.get(k) for k in ("gpus", "cpus", "mem_mb", "os", "docker")},
+                     "metrics": m.metrics} for m in registry.list()]
+        return JSONResponse({"machines": machines, "pending": len(registry.list(pending=True)),
+                             "update_cmd": update_cmd}, headers=_NO_STORE)
 
     async def _json(request: Request) -> dict[str, Any]:
         raw = await request.body()
@@ -158,7 +242,10 @@ def create_app(registry: Registry, public_url: str,
         approved = registry.is_approved(mid)
         # A pending machine may only say it is alive: what it reported when it
         # asked to join is what the owner is deciding on.
-        registry.heartbeat(mid, inv if (approved and isinstance(inv, dict)) else None)
-        return {"ok": True, "pending": not approved, "interval": HEARTBEAT_INTERVAL}
+        met = data.get("metrics")
+        registry.heartbeat(mid, inv if (approved and isinstance(inv, dict)) else None,
+                           met if (approved and isinstance(met, dict)) else None)
+        return {"ok": True, "pending": not approved, "interval": HEARTBEAT_INTERVAL,
+                "agent_sha256": agent_sha}
 
     return app

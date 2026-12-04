@@ -13,6 +13,7 @@ Commands (owner only):
   .join              one-line command that adds another machine to this hub
   .invite [reset|off] reusable join line; machines using it wait for your approval
   .approve <machine> / .deny <machine>
+  .dash [signout]    link to the resource dashboard in a browser
   .machines          machines that have joined
   .rename <machine> <new name>
   .forget <machine>  remove a machine
@@ -34,7 +35,8 @@ from onecmd.auth.owner import OWNER_KEY, check_owner
 from onecmd.hub import claude_cli, config as config_mod, login as login_mod, tmuxctl
 from onecmd.hub.config import ConfigError, SessionSpec
 from onecmd.hub.login import LoginError, LoginRelay
-from onecmd.hub.machines import TOKEN_TTL, Machine, Registry, summarize
+from onecmd.hub.machines import (DASH_TOKEN_TTL, TOKEN_TTL, Machine, Registry, summarize,
+                                 summarize_usage)
 from onecmd.hub.rc import Supervisor, tmux_name
 
 log = logging.getLogger(__name__)
@@ -55,6 +57,7 @@ HELP = (
     ".cancel — abandon a login in progress\n"
     ".join — add a machine (gives you one line to paste on it)\n"
     ".invite — reusable join line (each machine then needs your OK)\n"
+    ".dash — open the resource dashboard in a browser\n"
     ".machines — machines in this hub\n"
     ".rename <machine> <new name> — rename a machine\n"
     ".forget <machine> — remove a machine\n"
@@ -201,6 +204,20 @@ class Hub:
             await self._invite(connector, chat_id, rest)
         elif cmd in (".approve", ".deny"):
             await self._say(connector, chat_id, self._decide(cmd == ".approve", rest))
+        elif cmd == ".dash":
+            if self._registry is None or not self._public_url:
+                await self._say(connector, chat_id, "This hub has no public address yet "
+                                "(public_url in ~/.1cmd/hub.toml).")
+            elif rest == "signout":
+                n = self._registry.end_dash_sessions()
+                await self._say(connector, chat_id, f"Signed out {n} browser(s).")
+            else:
+                token = self._registry.new_dash_token()
+                await self._say(connector, chat_id,
+                                f"{self._public_url}/dash/login/{token}\n\n"
+                                f"Opens the dashboard and keeps that browser signed in for 30 days. "
+                                f"The link works once, for {DASH_TOKEN_TTL // 60} minutes; "
+                                "do not forward it. .dash signout ends every session.")
         elif cmd == ".machines":
             await self._say(connector, chat_id, self._format_machines())
         elif cmd == ".rename":
@@ -330,7 +347,9 @@ class Hub:
         lines = []
         for m in machines:
             state = "online" if m.online(now) else f"offline, last seen {_fmt_duration(now - m.last_seen)} ago"
-            lines.append(f"{m.name} — {state}\n  {summarize(m.inventory)}")
+            usage = summarize_usage(m.metrics) if m.online(now) else ""
+            lines.append(f"{m.name} — {state}\n  {summarize(m.inventory)}"
+                         + (f"\n  now: {usage}" if usage else ""))
         return "\n".join(lines) + tail
 
     async def on_machine_joined(self, machine: Machine) -> None:

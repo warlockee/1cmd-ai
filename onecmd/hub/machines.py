@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 TOKEN_TTL = 15 * 60
+DASH_TOKEN_TTL = 10 * 60
+DASH_SESSION_TTL = 30 * 24 * 3600
 PENDING_TTL = 24 * 3600       # an unanswered join request is dropped after this
 MAX_PENDING = 10              # join requests waiting for an answer at one time
 ONLINE_WITHIN = 90.0          # seconds since last heartbeat
@@ -85,6 +87,7 @@ class Machine:
     inventory: dict[str, Any]
     approved: bool = True
     origin: str = ""              # address the join request came from
+    metrics: dict[str, Any] | None = None   # latest usage the agent reported
 
     def online(self, now: float) -> bool:
         return now - self.last_seen <= ONLINE_WITHIN
@@ -115,6 +118,40 @@ def summarize(inv: dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
+def _pct(used: Any, total: Any) -> int | None:
+    try:
+        return round(100 * float(used) / float(total)) if total else None
+    except (TypeError, ValueError):
+        return None
+
+
+def summarize_usage(metrics: dict[str, Any] | None) -> str:
+    """One line of current usage, e.g. 'GPU 3/8 busy · CPU 12% · RAM 40% · disk 97%'."""
+    if not metrics:
+        return ""
+    parts: list[str] = []
+    gpus = [g for g in (metrics.get("gpus") or []) if isinstance(g, dict)]
+    if gpus:
+        busy = sum(1 for g in gpus if gpu_busy(g))
+        parts.append(f"GPU {busy}/{len(gpus)} busy")
+    if isinstance(metrics.get("cpu"), (int, float)):
+        parts.append(f"CPU {round(metrics['cpu'])}%")
+    mem = _pct(metrics.get("mem_used_mb"), metrics.get("mem_total_mb"))
+    if mem is not None:
+        parts.append(f"RAM {mem}%")
+    disk = _pct(metrics.get("disk_used_gb"), metrics.get("disk_total_gb"))
+    if disk is not None:
+        parts.append(f"disk {disk}%" + (" (!)" if disk >= 90 else ""))
+    return " · ".join(parts)
+
+
+def gpu_busy(g: dict[str, Any]) -> bool:
+    """A GPU counts as in use when it is computing or holds real memory."""
+    util = g.get("util") or 0
+    mem = _pct(g.get("mem_used_mb"), g.get("mem_total_mb")) or 0
+    return util >= 10 or mem >= 10
+
+
 class Registry:
     def __init__(self, db_path: str, *, clock: Callable[[], float] = time.time) -> None:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
@@ -129,7 +166,58 @@ class Registry:
         if "approved" not in cols:
             self._conn.execute("ALTER TABLE machines ADD COLUMN approved INTEGER NOT NULL DEFAULT 1")
             self._conn.execute("ALTER TABLE machines ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
+        if "metrics" not in cols:
+            self._conn.execute("ALTER TABLE machines ADD COLUMN metrics TEXT")
+        self._conn.executescript(
+            "CREATE TABLE IF NOT EXISTS dash_tokens(token_hash TEXT PRIMARY KEY, expires_at REAL);"
+            "CREATE TABLE IF NOT EXISTS dash_sessions(sid_hash TEXT PRIMARY KEY, expires_at REAL);")
         self._conn.commit()
+
+    # -- dashboard login (link from the bot -> browser session) -----------------
+
+    def new_dash_token(self) -> str:
+        token, now = secrets.token_urlsafe(24), self._clock()
+        with self._lock:
+            self._conn.execute("DELETE FROM dash_tokens WHERE expires_at < ?", (now,))
+            self._conn.execute("INSERT INTO dash_tokens VALUES(?, ?)", (_digest(token), now + DASH_TOKEN_TTL))
+            self._conn.commit()
+        return token
+
+    def dash_token_valid(self, token: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT expires_at FROM dash_tokens WHERE token_hash = ?",
+                                     (_digest(token),)).fetchone()
+        return row is not None and row[0] >= self._clock()
+
+    def redeem_dash_token(self, token: str) -> str | None:
+        """Consume a login token; returns a new session id, or None."""
+        now = self._clock()
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM dash_tokens WHERE token_hash = ? AND expires_at >= ?",
+                                     (_digest(token), now))
+            if cur.rowcount != 1:
+                self._conn.commit()
+                return None
+            sid = secrets.token_urlsafe(32)
+            self._conn.execute("DELETE FROM dash_sessions WHERE expires_at < ?", (now,))
+            self._conn.execute("INSERT INTO dash_sessions VALUES(?, ?)", (_digest(sid), now + DASH_SESSION_TTL))
+            self._conn.commit()
+        return sid
+
+    def dash_session_valid(self, sid: str) -> bool:
+        if not sid:
+            return False
+        with self._lock:
+            row = self._conn.execute("SELECT expires_at FROM dash_sessions WHERE sid_hash = ?",
+                                     (_digest(sid),)).fetchone()
+        return row is not None and row[0] >= self._clock()
+
+    def end_dash_sessions(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM dash_sessions")
+            self._conn.execute("DELETE FROM dash_tokens")
+            self._conn.commit()
+        return cur.rowcount
 
     # -- standing invite (reusable link; joins through it need approval) ------
 
@@ -251,30 +339,38 @@ class Registry:
         ok = hmac.compare_digest(expected, _digest(secret))
         return mid if (ok and row) else None
 
-    def heartbeat(self, mid: str, inventory: dict[str, Any] | None) -> None:
+    def heartbeat(self, mid: str, inventory: dict[str, Any] | None,
+                  metrics: dict[str, Any] | None = None) -> None:
+        sets, args = ["last_seen = ?"], [self._clock()]
+        if inventory is not None:
+            sets.append("inventory = ?")
+            args.append(json.dumps(inventory))
+        if metrics is not None:
+            sets.append("metrics = ?")
+            args.append(json.dumps(metrics))
         with self._lock:
-            if inventory is not None:
-                self._conn.execute("UPDATE machines SET last_seen = ?, inventory = ? WHERE id = ?",
-                                   (self._clock(), json.dumps(inventory), mid))
-            else:
-                self._conn.execute("UPDATE machines SET last_seen = ? WHERE id = ?",
-                                   (self._clock(), mid))
+            self._conn.execute(f"UPDATE machines SET {', '.join(sets)} WHERE id = ?", (*args, mid))
             self._conn.commit()
 
     def list(self, pending: bool = False) -> list[Machine]:
         """Machines in the fleet; with *pending*, the ones waiting for approval instead."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, name, joined_at, last_seen, inventory, approved, origin"
+                "SELECT id, name, joined_at, last_seen, inventory, approved, origin, metrics"
                 " FROM machines WHERE approved = ? ORDER BY name", (0 if pending else 1,)
             ).fetchall()
         out = []
-        for mid, name, joined, seen, inv, approved, origin in rows:
+        for mid, name, joined, seen, inv, approved, origin, met in rows:
             try:
                 data = json.loads(inv or "{}")
             except ValueError:
                 data = {}
-            out.append(Machine(mid, name, joined, seen, data, bool(approved), origin))
+            try:
+                usage = json.loads(met) if met else None
+            except ValueError:
+                usage = None
+            out.append(Machine(mid, name, joined, seen, data, bool(approved), origin,
+                               usage if isinstance(usage, dict) else None))
         return out
 
     def rename(self, old: str, new: str) -> str | None:

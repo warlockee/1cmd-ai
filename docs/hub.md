@@ -75,6 +75,18 @@ old one stops working), `.invite off` turns it off.
 The name and hardware in a request are whatever the asking machine reports, so
 approve only requests you are expecting.
 
+### Resource dashboard
+
+`.dash` replies with a sign-in link; opening it shows every machine with live
+CPU, memory, disk and per-GPU compute and memory, refreshed every 10 seconds,
+and keeps that browser signed in for 30 days. The link works once, for 10
+minutes. `.dash signout` ends every browser session. `.machines` shows the
+same usage as one line per machine.
+
+Agents report usage with each check-in and replace themselves when the hub
+has a newer `agent.py` (verified by SHA-256). A machine that joined before
+this existed needs one manual update: `curl -fsSL https://<hub>/update.sh | sh`.
+
 At this stage the agent reports inventory and liveness. Running commands,
 deploying and `ssh` through the hub come with the next phase.
 
@@ -85,7 +97,7 @@ public_url = "https://hub.example.com"
 listen = "127.0.0.1:8787"       # default
 ```
 
-and a TLS proxy in front, e.g. Caddy: `hub.example.com { reverse_proxy 127.0.0.1:8787 }`.
+and a TLS proxy in front forwarding `/j/`, `/agent.py`, `/update.sh`, `/api/` and `/dash`, e.g. Caddy: `hub.example.com { reverse_proxy 127.0.0.1:8787 }`.
 Plain http is refused except for localhost, because the join token and the
 machine secret travel over this address.
 
@@ -100,6 +112,7 @@ machine secret travel over this address.
 | `.join` | One line to paste on a new machine |
 | `.invite` / `.invite reset` / `.invite off` | Reusable join line; each machine then needs your approval |
 | `.approve <machine>` / `.deny <machine>` | Answer a join request (same as the buttons) |
+| `.dash` / `.dash signout` | Sign-in link for the web dashboard; end all browser sessions |
 | `.machines` | Machines in this hub, online state, hardware |
 | `.rename <machine> <new name>` | Rename a machine |
 | `.forget <machine>` | Remove a machine |

@@ -4,11 +4,16 @@
   agent.py join <hub_url> <token>    enrol this machine with a one-time token
   agent.py run [--once]              report to the hub (heartbeat + inventory)
   agent.py inventory                 print what would be reported
+  agent.py metrics                   print current usage as reported
+
+While running, the agent replaces itself with the hub's current agent.py when
+the hub announces a different one (checked by SHA-256 before it is installed).
 
 Only outbound HTTPS to the hub; nothing listens on this machine.
 State: ~/.1cmd/agent.json (mode 600) holds the hub URL and this machine's secret.
 """
 import glob
+import hashlib
 import json
 import os
 import platform
@@ -20,7 +25,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.1"
+VERSION = "0.2"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 INVENTORY_EVERY = 3600      # resend inventory at least this often (seconds)
 
@@ -93,6 +98,116 @@ def inventory():
     }
 
 
+_prev_cpu = None
+
+
+def _cpu_percent():
+    """CPU busy % since the previous call (Linux); load average otherwise."""
+    global _prev_cpu
+    try:
+        with open("/proc/stat") as f:
+            parts = [int(x) for x in f.readline().split()[1:9]]
+        idle, total = parts[3] + parts[4], sum(parts)
+        prev, _prev_cpu = _prev_cpu, (idle, total)
+        if prev and total > prev[1]:
+            return round(100.0 * (1 - (idle - prev[0]) / float(total - prev[1])), 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return round(min(100.0, 100.0 * os.getloadavg()[0] / (os.cpu_count() or 1)), 1)
+    except (OSError, AttributeError):
+        return None
+
+
+def _mem_used_mb():
+    total = avail = None
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    total = int(line.split()[1]) // 1024
+                elif line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) // 1024
+    except OSError:
+        return None
+    return total - avail if total is not None and avail is not None else None
+
+
+def _gpu_metrics():
+    if not shutil.which("nvidia-smi"):
+        return []
+    out = _run(["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits"])
+    gpus = []
+    for line in out.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) != 5:
+            continue
+
+        def num(v):
+            try:
+                return int(float(v))
+            except ValueError:
+                return None
+        gpus.append({"index": num(p[0]), "util": num(p[1]), "mem_used_mb": num(p[2]),
+                     "mem_total_mb": num(p[3]), "temp_c": num(p[4])})
+    return gpus
+
+
+def metrics():
+    try:
+        disk = shutil.disk_usage(os.path.expanduser("~"))
+        disk_used_gb, disk_total_gb = (disk.total - disk.free) // 2**30, disk.total // 2**30
+    except OSError:
+        disk_used_gb = disk_total_gb = None
+    return {
+        "cpu": _cpu_percent(),
+        "mem_used_mb": _mem_used_mb(),
+        "mem_total_mb": _mem_mb(),
+        "disk_used_gb": disk_used_gb,
+        "disk_total_gb": disk_total_gb,
+        "gpus": _gpu_metrics(),
+    }
+
+
+def _self_path():
+    return os.path.abspath(__file__)
+
+
+def _self_sha():
+    try:
+        with open(_self_path(), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+_last_update_try = 0.0
+
+
+def _maybe_update(hub, want):
+    """Install the hub's agent.py if it differs from this file, then re-exec."""
+    global _last_update_try
+    if not want or want == _self_sha() or time.time() - _last_update_try < 3600:
+        return
+    _last_update_try = time.time()
+    try:
+        req = urllib.request.Request(hub + "/agent.py", headers={"User-Agent": "1cmd-agent/" + VERSION})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = resp.read(1024 * 1024)
+        if hashlib.sha256(data).hexdigest() != want:
+            return
+        compile(data, "agent.py", "exec")
+        path = _self_path()
+        tmp = path + ".new"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except Exception:
+        return
+    os.execv(sys.executable, [sys.executable, path, "run"])
+
+
 def _post(url, body, auth=None, timeout=30):
     data = json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, method="POST",
@@ -151,7 +266,7 @@ def cmd_run(once=False):
     interval, backoff = 30, 5
     last_inv, last_inv_at = None, 0.0
     while True:
-        body = {"agent": VERSION}
+        body = {"agent": VERSION, "metrics": metrics()}
         inv = inventory()
         if inv != last_inv or time.time() - last_inv_at > INVENTORY_EVERY:
             body["inventory"] = inv
@@ -162,6 +277,8 @@ def cmd_run(once=False):
             interval = max(5, min(int(resp.get("interval", 30)), 600))
             backoff = 5
             wait = interval
+            if not once:
+                _maybe_update(st["hub"], resp.get("agent_sha256"))
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 # Forgotten by the hub: stop for good (exit 0 so the service
@@ -183,6 +300,11 @@ def main(argv):
         return cmd_run(once="--once" in argv[2:])
     if len(argv) == 2 and argv[1] == "inventory":
         print(json.dumps(inventory(), indent=2))
+        return 0
+    if len(argv) == 2 and argv[1] == "metrics":
+        _cpu_percent()
+        time.sleep(0.5)
+        print(json.dumps(metrics(), indent=2))
         return 0
     print(__doc__.strip(), file=sys.stderr)
     return 2
