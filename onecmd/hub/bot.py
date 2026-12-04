@@ -568,6 +568,7 @@ class Hub:
             "1. Open this link and sign in:\n"
             f"{html.escape(url)}\n\n"
             "2. Copy the code it shows and send it here as your next message.\n"
+            "3. Wait: checking the code takes up to a minute. I will reply \"Signed in.\"\n"
             "Send .cancel to abandon.")
 
     async def _login_code(self, connector: Any, chat_id: str, code: str, raw: Any) -> None:
@@ -578,6 +579,9 @@ class Hub:
                 await connector.delete_message(chat_id, str(mid))
             except Exception:
                 pass
+        await self._say(connector, chat_id,
+                        "Got the code (deleted from the chat). Checking it with Claude, "
+                        "this can take up to a minute. Please wait for \"Signed in.\"")
         result = await asyncio.to_thread(self._relay.submit, code)
         if not result.ok:
             await self._say(connector, chat_id, result.message)

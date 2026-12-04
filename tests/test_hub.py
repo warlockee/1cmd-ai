@@ -1339,3 +1339,18 @@ def test_cli_ssh_fills_in_the_agent_user(tmp_path, monkeypatch):
     cli.main(["ssh", "root@m-gpu-box"])
     assert calls == [["ssh", "shanhai@m-gpu-box", "uptime"], ["ssh", "root@m-gpu-box"]]
     assert cli.main(["ssh", "nope"]) == 1
+
+
+@needs_tmux
+async def test_login_code_is_acknowledged_before_the_slow_check(fake):
+    claude = str(fake / "claude")
+    store = Store(str(fake / "s.sqlite"))
+    hub = Hub(store, Supervisor((), claude, store), claude, owner_id=1,
+              relay=LoginRelay(claude, result_timeout=15))
+    c = FakeConnector()
+    await hub.on_message(c, "1", "1", ".login")
+    assert "Wait" in c.sent[-1][1] and "Signed in." in c.sent[-1][1]
+    n = len(c.sent)
+    await hub.on_message(c, "1", "1", "goodcode#state1234")
+    assert c.sent[n][1].startswith("Got the code") and "up to a minute" in c.sent[n][1]
+    assert c.sent[-1][1].startswith("Signed in.")
