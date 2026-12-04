@@ -60,7 +60,8 @@ def pick(snap: list[dict[str, Any]], *, gpus: int = 0, vram_gb: float = 0, mem_g
     """Choose a machine (and GPU indices) that meets the request, or say why none does.
 
     Among machines that fit, take the one with the fewest free GPUs left over
-    (keeps big machines whole for big jobs), then the least busy CPU.
+    (keeps big machines whole for big jobs), then the least busy CPU.  A job
+    that asks for no GPU prefers machines that have none.
     """
     label, model = label.lower(), model.lower()
     fits, reasons = [], {"offline": 0, "access off": 0, "label": 0, "gpus": 0, "memory": 0, "disk": 0}
@@ -87,7 +88,8 @@ def pick(snap: list[dict[str, Any]], *, gpus: int = 0, vram_gb: float = 0, mem_g
         if disk_gb and (m["disk_free_gb"] or 0) < disk_gb:
             reasons["disk"] += 1
             continue
-        fits.append((len(free) - gpus if gpus else m["gpus_free"], m["cpu_pct"] or 0, m["name"], m, free))
+        # A job that needs no GPU goes to a machine without GPUs when one fits.
+        fits.append((len(free) - gpus if gpus else m["gpus_total"], m["cpu_pct"] or 0, m["name"], m, free))
     if not fits:
         if name and not any(m["name"] == name for m in snap):
             return f"no machine named {name!r}"

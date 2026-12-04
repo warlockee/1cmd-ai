@@ -1678,6 +1678,7 @@ def test_pool_snapshot_and_pick(tmp_path):
     assert (m["name"], idx) == ("big", [1, 2])
     assert pool.pick(s, gpus=1, model="h100")[0]["name"] == "big"
     assert pool.pick(s, label="web")[0]["name"] == "cpu"
+    assert pool.pick(s, mem_gb=10)[0]["name"] == "cpu"             # no GPU asked: spare the GPU boxes
     assert pool.pick(s, name="small")[0]["name"] == "small"
     assert "without enough free GPUs" in pool.pick(s, gpus=4)
     assert "short of memory" in pool.pick(s, mem_gb=500)
