@@ -61,7 +61,8 @@ async def _run(cfg: HubConfig, claude: str) -> None:
     registry = Registry(str(cfg.state_dir / "machines.sqlite"))
     hub = Hub(store, sup, claude, owner_id=cfg.owner_id, pair_code=cfg.pair_code,
               registry=registry, public_url=cfg.public_url)
-    tg = TelegramConnector(token=cfg.token)
+    # Keep messages sent during a hub restart: an approval must not vanish.
+    tg = TelegramConnector(token=cfg.token, drop_pending=False)
     hub.bind(tg)
 
     tasks = {asyncio.create_task(tg.start(hub.on_message, hub.on_callback)),

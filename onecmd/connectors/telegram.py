@@ -64,7 +64,9 @@ def _split(text: str) -> list[str]:
 class TelegramConnector(Connector):
     """Connector implementation for Telegram using python-telegram-bot v21+."""
 
-    def __init__(self, token: str) -> None:
+    def __init__(self, token: str, drop_pending: bool = True) -> None:
+        # drop_pending: discard messages sent while the bot was not running.
+        self._drop_pending = drop_pending
         self._token = token
         self._app: Application | None = None
         self._bot = None
@@ -132,7 +134,7 @@ class TelegramConnector(Connector):
         await self._app.start()
         await self._app.updater.start_polling(
             allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY],
-            drop_pending_updates=True,
+            drop_pending_updates=self._drop_pending,
         )
         try:
             await self._stopped.wait()

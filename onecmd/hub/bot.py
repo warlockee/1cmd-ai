@@ -166,6 +166,8 @@ class Hub:
 
     async def _dispatch(self, connector: Any, chat_id: str, text: str, raw: Any) -> None:
         cmd, _, rest = text.partition(" ")
+        if cmd.startswith("."):
+            log.info("command %s", cmd)      # the command word only: arguments may be private
         cmd, rest = cmd.lower(), rest.strip()
 
         if cmd in (".help", "/start", "/help"):
@@ -311,6 +313,7 @@ class Hub:
         except Exception:
             pass
         action, _, name = data.partition(":")
+        log.info("button %s for %s", action, name)
         if action in ("ok", "no"):
             await self._say(connector, chat_id, self._decide(action == "ok", name))
 
