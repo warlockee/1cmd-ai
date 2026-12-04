@@ -350,6 +350,7 @@ def test_supervisor_trust_prompt_reported_once_then_answered_by_user(fake):
     assert _wait(lambda: "Trust" in tmuxctl.capture(tmux_name("a")))
     events = sup.tick()
     assert len(events) == 1 and "waiting for an answer" in events[0] and ".keys a y" in events[0]
+    assert events[0].buttons == [("Trust", "keys:a:y"), ("Don't trust", "keys:a:n")]
     assert sup.tick() == []                               # not repeated
     assert sup.status()[0].state == "waiting"
     assert not (fake / "trust_answer").exists()           # never answered on its own
@@ -1354,3 +1355,27 @@ async def test_login_code_is_acknowledged_before_the_slow_check(fake):
     await hub.on_message(c, "1", "1", "goodcode#state1234")
     assert c.sent[n][1].startswith("Got the code") and "up to a minute" in c.sent[n][1]
     assert c.sent[-1][1].startswith("Signed in.")
+
+
+
+@needs_tmux
+async def test_trust_button_answers_the_prompt(fake):
+    (fake / "ask_trust").touch()
+    claude = str(fake / "claude")
+    store = Store(str(fake / "s.sqlite"))
+    sup = Supervisor((SessionSpec("a", str(fake)),), claude, store)
+    hub = Hub(store, sup, claude, owner_id=1)
+    c = ButtonConnector()
+    sup.tick()
+    assert _wait(lambda: "Trust" in tmuxctl.capture(tmux_name("a")))
+    await hub.on_callback(c, "9", "9", "keys:a:y", "cb0")        # not the owner: ignored
+    assert not (fake / "trust_answer").exists() and c.sent == []
+    await hub.on_callback(c, "1", "1", "keys:a:y", "cb1")
+    assert _wait(lambda: (fake / "trust_answer").exists())
+    assert (fake / "trust_answer").read_text().strip() == "y"
+    assert c.sent[-1][1].startswith("Answered y for a.")
+    assert _wait(lambda: "Remote Control active" in tmuxctl.capture(tmux_name("a")))
+    await hub.on_callback(c, "1", "1", "keys:a:y", "cb2")        # nothing waiting any more
+    assert "no longer waiting" in c.sent[-1][1]
+    await hub.on_callback(c, "1", "1", "keys:a:rm -rf ~", "cb3")  # only y/n are ever typed
+    assert "no longer waiting" in c.sent[-1][1] or c.sent[-1][1].startswith("Answered") is False

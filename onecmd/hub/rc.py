@@ -33,6 +33,17 @@ _TRUST_PROMPT_RE = re.compile(r"^trust .+\? \[y/n\]\s*$", re.IGNORECASE)
 _YESNO_RE = re.compile(r"(\[y/n\]|\(y/n\))\s*$", re.IGNORECASE)
 
 
+class Notice(str):
+    """A message for the user, optionally with reply buttons [(label, data)]."""
+    buttons: list[tuple[str, str]] | None = None
+
+    @classmethod
+    def with_buttons(cls, text: str, buttons: list[tuple[str, str]]) -> "Notice":
+        n = cls(text)
+        n.buttons = buttons
+        return n
+
+
 def last_line(screen: str) -> str:
     lines = [l.strip() for l in screen.splitlines() if l.strip()]
     return lines[-1] if lines else ""
@@ -126,10 +137,13 @@ class Supervisor:
         if rt.told_waiting == line:
             return None
         rt.told_waiting = line
-        hint = (f"If you trust that folder: .keys {spec.name} y  "
-                "(or set trust = true for this session)"
-                if _TRUST_PROMPT_RE.search(line) else f"Answer with .keys {spec.name} <y or n>")
-        return f"Session {spec.name} is waiting for an answer:\n{line[:300]}\n{hint}"
+        is_trust = bool(_TRUST_PROMPT_RE.search(line))
+        hint = (f"Tap Trust if this is your folder (same as .keys {spec.name} y)."
+                if is_trust else f"Answer with the buttons or .keys {spec.name} <y or n>.")
+        text = (f"Session {spec.name} is waiting for an answer and will not show up in the "
+                f"Claude app until you reply:\n{line[:300]}\n{hint}")
+        yes, no = ("Trust", "Don't trust") if is_trust else ("Yes", "No")
+        return Notice.with_buttons(text, [(yes, f"keys:{spec.name}:y"), (no, f"keys:{spec.name}:n")])
 
     # -- public -------------------------------------------------------------
 

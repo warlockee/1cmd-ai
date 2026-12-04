@@ -375,7 +375,22 @@ class Hub:
         except Exception:
             pass
         action, _, name = data.partition(":")
-        log.info("button %s for %s", action, name)
+        log.info("button %s for %s", action, name.split(":")[0])
+        if action == "keys":
+            sess, _, answer = name.partition(":")
+            if answer in ("y", "n") and sess in self._sup.names():
+                screen = tmuxctl.capture(f"rc-{sess}")
+                from onecmd.hub.rc import _YESNO_RE, last_line
+                if not _YESNO_RE.search(last_line(screen)):
+                    await self._say(connector, chat_id, f"{sess} is no longer waiting for an answer.")
+                    return
+                tmuxctl.send_text(f"rc-{sess}", answer)
+                tmuxctl.send_enter(f"rc-{sess}")
+                await self._say(connector, chat_id,
+                                f"Answered {answer} for {sess}." + (
+                                    " It should appear in the Claude app (Code) in a few seconds."
+                                    if answer == "y" else ""))
+            return
         if action in ("ok", "no"):
             await self._say(connector, chat_id, self._decide(action == "ok", name))
 
@@ -639,6 +654,14 @@ class Hub:
                 chat_id = self._store.get(CHAT_KEY)
                 if chat_id:
                     for event in events:
+                        buttons = getattr(event, "buttons", None)
+                        if buttons:
+                            try:
+                                await connector.send_message(chat_id, html.escape(str(event)),
+                                                             buttons=buttons)
+                                continue
+                            except Exception as exc:
+                                log.error("send failed: %s", exc)
                         await self._say(connector, chat_id, event)
                 elif events:
                     log.warning("no owner chat yet; dropped: %s", events)
