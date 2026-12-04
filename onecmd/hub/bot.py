@@ -54,6 +54,8 @@ LOGGED_OUT_KEY = "hub.auth.logged_out_notified"
 WARN_HOURS = 24.0
 RC_INTERVAL = 30.0
 DISK_INTERVAL = 600.0
+DISK_FULL = 0.90      # tell the owner when a machine's disk is this full
+DISK_REARM = 0.85
 AUTH_INTERVAL = 1800.0
 OFFLINE_AFTER = 180.0     # a machine is reported offline after this long without a check-in
 
@@ -566,6 +568,25 @@ class Hub:
                 continue
             out.append(f"{m.name} is back online." if online else
                        f"{m.name} went offline (no check-in for {_fmt_duration(now - m.last_seen)}).")
+        out += self.machine_disk_notices()
+        return out
+
+    def machine_disk_notices(self) -> list[str]:
+        """Once when a machine's disk passes 90% full; again only after it drops below 85%."""
+        out: list[str] = []
+        for m in self._registry.list():
+            mt = m.metrics or {}
+            used, total = mt.get("disk_used_gb"), mt.get("disk_total_gb")
+            if not isinstance(used, (int, float)) or not isinstance(total, (int, float)) or total <= 0:
+                continue
+            frac = used / total
+            key = f"disk_warned.{m.id}"
+            warned = self._store.get(key) == "1"
+            if frac >= DISK_FULL and not warned:
+                self._store.set(key, "1")
+                out.append(f"{m.name}: disk {frac:.0%} full ({total - used:.0f} GB free of {total:.0f} GB).")
+            elif frac < DISK_REARM and warned:
+                self._store.set(key, "0")
         return out
 
     async def _set_mode(self, connector: Any, chat_id: str, rest: str) -> None:

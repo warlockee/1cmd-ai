@@ -1,6 +1,11 @@
-# 1cmd hub (phase 1)
+# 1cmd hub
 
-Runs on the machine where your Claude Code sessions live (today: the jump host).
+A small always-on server that manages your machines from Telegram and your
+phone. Machines run a one-file agent that only dials out to the hub, so machines
+behind NAT or a VPN work too. From the hub you get: one-line onboarding, a
+resource dashboard, labels, shell commands on chosen machines, ssh to any
+machine through the hub, and Claude Code sessions (Remote Control) on the hub
+that can reach the whole fleet. It also:
 
 - Keeps one `claude remote-control` server per configured folder alive in tmux,
   restarts it when it dies and reattaches to the same conversation when Claude
@@ -79,7 +84,8 @@ the Approve button (or `.approve` / `.deny`).
 CPU, memory, disk and per-GPU compute and memory, refreshed every 10 seconds,
 and keeps that browser signed in for 30 days. The link works once, for 10
 minutes. `.dash signout` ends every browser session. `.machines` shows the
-same usage as one line per machine.
+same usage as one line per machine. When a machine's disk passes 90% full the
+bot tells you once (again only after it has dropped below 85%).
 
 Agents report usage with each check-in and replace themselves when the hub
 has a newer `agent.py` (verified by SHA-256). A machine that joined before
@@ -143,8 +149,8 @@ machine secret travel over this address.
 | `.login` | Start a re-login; your next message is taken as the code |
 | `.cancel` | Abandon a login in progress |
 | `.join` | One line to paste on a new machine |
-| `.invite` / `.invite reset` / `.invite off` | Reusable join line; each machine then needs your approval |
-| `.approve <machine>` / `.deny <machine>` | Answer a join request (same as the buttons) |
+| `.invite` / `.invite reset` / `.invite off` | Reusable join line for any number of machines |
+| `.approve <machine>` / `.deny <machine>` | Answer a join request, only with `invite_approval = true` |
 | `.dash` / `.dash signout` | Sign-in link for the web dashboard; end all browser sessions |
 | `.machines` | Machines in this hub, online state, hardware |
 | `.run [-t secs] <machine\|label\|all> <command>` | Run a shell command and get the output |

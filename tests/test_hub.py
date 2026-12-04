@@ -1569,3 +1569,18 @@ def test_diskguard_under_pressure_keeps_only_recent_and_tells_you(tmp_path, monk
     assert "88% full" in msg and "Now 60%" in msg and "Still" not in msg
     rep.after = 0.95
     assert "Still nearly full" in diskguard.notice(rep)
+
+
+def test_machine_disk_full_is_reported_once(tmp_path):
+    store = Store(str(tmp_path / "s.sqlite"))
+    reg = Registry(str(tmp_path / "m.sqlite"))
+    hub = Hub(store, Supervisor((), "claude", store), "claude", owner_id=1, registry=reg)
+    m, _ = reg.join(reg.new_token(), INV)
+    for used, expect in ((80, 0), (93, 1), (95, 0), (84, 0), (91, 1)):
+        reg.heartbeat(m.id, None, {"disk_used_gb": used, "disk_total_gb": 100})
+        notes = hub.machine_disk_notices()
+        assert len(notes) == expect, (used, notes)
+    assert "91% full (9 GB free of 100 GB)" in notes[0]
+    # A restarted hub remembers it already told you.
+    again = Hub(store, Supervisor((), "claude", store), "claude", owner_id=1, registry=reg)
+    assert again.machine_disk_notices() == []
