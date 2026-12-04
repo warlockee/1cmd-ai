@@ -21,11 +21,53 @@ PENDING_TTL = 24 * 3600       # an unanswered join request is dropped after this
 MAX_PENDING = 10              # join requests waiting for an answer at one time
 ONLINE_WITHIN = 90.0          # seconds since last heartbeat
 HEARTBEAT_INTERVAL = 30
+# Join codes are typed or pasted by hand, so they are short: 5 characters from
+# an alphabet without look-alikes (no 0/o, 1/l/i).  31^5 is about 28 million;
+# what keeps them from being guessed is the attempt limit below, not length.
+CODE_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+CODE_LEN = 5
+FAIL_WINDOW = 15 * 60
+FAILS_PER_ORIGIN = 10         # wrong codes from one address per window
+FAILS_TOTAL = 200             # wrong codes from everyone per window
 _NAME_OK = re.compile(r"[^a-z0-9-]+")
 
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def new_code() -> str:
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
+
+
+def normalize_code(code: str) -> str:
+    return code.strip().lower()
+
+
+class GuessLimiter:
+    """Counts wrong join codes; in memory, per address and in total."""
+
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._fails: list[tuple[float, str]] = []
+
+    def _prune(self) -> None:
+        cutoff = self._clock() - FAIL_WINDOW
+        self._fails = [f for f in self._fails if f[0] >= cutoff]
+
+    def blocked(self, origin: str) -> bool:
+        with self._lock:
+            self._prune()
+            if len(self._fails) >= FAILS_TOTAL:
+                return True
+            return sum(1 for _, o in self._fails if o == origin) >= FAILS_PER_ORIGIN
+
+    def failed(self, origin: str) -> None:
+        with self._lock:
+            self._prune()
+            if len(self._fails) < FAILS_TOTAL * 2:
+                self._fails.append((self._clock(), origin))
 
 
 def clean_name(hostname: str) -> str:
@@ -97,7 +139,9 @@ class Registry:
 
     def reset_invite(self) -> str:
         """Create or replace the invite key.  The old link stops working."""
-        key = secrets.token_urlsafe(18)
+        key = new_code()
+        while self.token_valid(key):
+            key = new_code()
         with self._lock:
             self._conn.execute("INSERT OR REPLACE INTO settings VALUES('invite', ?)", (key,))
             self._conn.commit()
@@ -109,6 +153,7 @@ class Registry:
             self._conn.commit()
 
     def link_valid(self, token: str) -> bool:
+        token = normalize_code(token)
         key = self.invite_key()
         if key and hmac.compare_digest(key.encode(), token.encode()):
             return True
@@ -117,8 +162,10 @@ class Registry:
     # -- join tokens --------------------------------------------------------
 
     def new_token(self) -> str:
-        token = secrets.token_urlsafe(18)
         now = self._clock()
+        token = new_code()
+        while self.link_valid(token):          # never hand out a code that is live
+            token = new_code()
         with self._lock:
             self._conn.execute("DELETE FROM join_tokens WHERE expires_at < ?", (now,))
             self._conn.execute("INSERT INTO join_tokens VALUES(?, ?)",
@@ -127,6 +174,7 @@ class Registry:
         return token
 
     def token_valid(self, token: str) -> bool:
+        token = normalize_code(token)
         with self._lock:
             row = self._conn.execute("SELECT expires_at FROM join_tokens WHERE token_hash = ?",
                                      (_digest(token),)).fetchone()
@@ -144,6 +192,7 @@ class Registry:
         if too many requests are already waiting.
         """
         now = self._clock()
+        token = normalize_code(token)
         invite = self.invite_key()
         with self._lock:
             self._conn.execute("DELETE FROM machines WHERE approved = 0 AND joined_at < ?",

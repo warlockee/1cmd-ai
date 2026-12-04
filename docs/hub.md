@@ -51,7 +51,9 @@ trust = true                  # answer "Trust this folder?" with yes
 Once the hub is up, a machine joins with one pasted line and no questions:
 
 1. Send `.join` to the bot. It replies with
-   `curl -fsSL https://<hub>/j/<token> | sh` (works once, for 15 minutes).
+   `curl -fsSL https://<hub>/j/<code> | sh` (works once, for 15 minutes). The
+   code is 5 characters; wrong codes are rate-limited (10 per address and 200
+   in total per 15 minutes), which is what makes a short code safe.
 2. Paste it on the new machine. It needs only `curl` and `python3` (3.8+); no
    root, no open ports, nothing else installed.
 3. The bot tells you it joined, with what it found: GPUs, CPU, memory, disk,

@@ -129,8 +129,10 @@ UNIT
     systemctl --user daemon-reload
     systemctl --user enable --quiet onecmd-hub
     systemctl --user restart onecmd-hub
-    loginctl enable-linger "$(id -un)" 2>/dev/null \
-      || echo "note: run 'sudo loginctl enable-linger $(id -un)' so the hub keeps running after you log out"
+    if [ "$(loginctl show-user "$(id -un)" -p Linger 2>/dev/null)" != "Linger=yes" ]; then
+      loginctl enable-linger "$(id -un)" 2>/dev/null \
+        || echo "note: run 'sudo loginctl enable-linger $(id -un)' so the hub keeps running after you log out"
+    fi
   else
     say "No systemd user session; starting the hub in tmux (it will not survive a reboot)"
     tmux kill-session -t =1cmd-hub 2>/dev/null || true

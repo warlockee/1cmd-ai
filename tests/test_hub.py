@@ -833,3 +833,62 @@ async def test_invite_line_then_approve_end_to_end(live_hub, tmp_path):
     await hub.on_message(conn, "1", "1", ".invite off")
     r4, _ = await asyncio.to_thread(run_on, tmp_path / "m3")
     assert r4.returncode != 0 and reg.list(pending=True) == []
+
+
+# -- short join codes and the guess limit ---------------------------------------
+
+def test_join_codes_are_short_and_case_insensitive(tmp_path):
+    from onecmd.hub.machines import CODE_ALPHABET, CODE_LEN
+    reg = Registry(str(tmp_path / "m.sqlite"))
+    codes = {reg.new_token() for _ in range(50)}
+    assert len(codes) == 50
+    assert all(len(c) == CODE_LEN and set(c) <= set(CODE_ALPHABET) for c in codes)
+    assert not set("01loi") & set(CODE_ALPHABET)
+    code = codes.pop()
+    assert reg.link_valid(code.upper()) and reg.join(f" {code.upper()} ", INV)[0].approved
+    key = reg.reset_invite()
+    assert len(key) == CODE_LEN and not reg.join(key.upper(), INV)[0].approved
+
+
+def test_guess_limiter(tmp_path):
+    from onecmd.hub.machines import FAILS_PER_ORIGIN, FAILS_TOTAL, FAIL_WINDOW, GuessLimiter
+    clock = Clock()
+    g = GuessLimiter(clock)
+    for _ in range(FAILS_PER_ORIGIN):
+        assert not g.blocked("a")
+        g.failed("a")
+    assert g.blocked("a") and not g.blocked("b")          # one address cannot lock out another
+    clock.t += FAIL_WINDOW + 1
+    assert not g.blocked("a")
+    for i in range(FAILS_TOTAL):
+        g.failed(f"ip{i}")
+    assert g.blocked("never-seen")                         # spread-out guessing is capped too
+    clock.t += FAIL_WINDOW + 1
+    assert not g.blocked("never-seen")
+
+
+async def test_wrong_codes_get_blocked_over_http(live_hub):
+    import asyncio, urllib.error, urllib.request
+    from onecmd.hub.machines import FAILS_PER_ORIGIN
+    hub, conn, reg, url = live_hub
+
+    def get(code):
+        return urllib.request.urlopen(f"{url}/j/{code}", timeout=10).read().decode()
+
+    def join(code):
+        req = urllib.request.Request(url + "/api/join", method="POST",
+                                     data=('{"token":"%s","inventory":{}}' % code).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            return urllib.request.urlopen(req, timeout=10).status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    good = reg.new_token()
+    for i in range(FAILS_PER_ORIGIN):
+        assert "expired or was already used" in await asyncio.to_thread(get, f"zz{i:03d}")
+    assert "too many wrong join codes" in await asyncio.to_thread(get, "zzzzz")
+    # Once blocked, even the right code is refused from that address, and it is not consumed.
+    assert "too many wrong join codes" in await asyncio.to_thread(get, good)
+    assert await asyncio.to_thread(join, good) == 429
+    assert reg.token_valid(good) and reg.list() == []

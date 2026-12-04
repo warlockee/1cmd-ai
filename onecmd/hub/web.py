@@ -16,11 +16,11 @@ from typing import Any, Awaitable, Callable
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
-from onecmd.hub.machines import HEARTBEAT_INTERVAL, Machine, Registry
+from onecmd.hub.machines import HEARTBEAT_INTERVAL, GuessLimiter, Machine, Registry
 
 AGENT_FILE = Path(__file__).parent.parent / "agent" / "agent.py"
 MAX_BODY = 64 * 1024
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{5,64}$")
 
 def _origin(request: Request) -> str:
     """Address of the machine asking.  Behind the local TLS proxy, what the proxy saw."""
@@ -83,6 +83,9 @@ fi
 echo "1cmd: done. This machine now reports to the hub."
 '''
 
+BLOCKED_SCRIPT = ("#!/bin/sh\necho '1cmd: too many wrong join codes from here. "
+                  "Wait 15 minutes and try again.' >&2\nexit 1\n")
+
 EXPIRED_SCRIPT = ("#!/bin/sh\necho '1cmd: this join link has expired or was already used. "
                   "Ask the hub owner for a new one.' >&2\nexit 1\n")
 
@@ -95,6 +98,7 @@ def join_script(public_url: str, token: str) -> str:
 def create_app(registry: Registry, public_url: str,
                on_joined: JoinedFn | None = None) -> FastAPI:
     app = FastAPI(title="1cmd hub", docs_url=None, redoc_url=None, openapi_url=None)
+    guesses = GuessLimiter(registry._clock)
 
     async def _json(request: Request) -> dict[str, Any]:
         raw = await request.body()
@@ -109,8 +113,12 @@ def create_app(registry: Registry, public_url: str,
         return data
 
     @app.get("/j/{token}", response_class=PlainTextResponse)
-    async def join_link(token: str) -> str:
+    async def join_link(token: str, request: Request) -> str:
+        origin = _origin(request)
+        if guesses.blocked(origin):
+            return BLOCKED_SCRIPT
         if not _TOKEN_RE.match(token) or not registry.link_valid(token):
+            guesses.failed(origin)
             return EXPIRED_SCRIPT
         return join_script(public_url, token)
 
@@ -124,8 +132,12 @@ def create_app(registry: Registry, public_url: str,
         token, inv = data.get("token"), data.get("inventory")
         if not isinstance(token, str) or not isinstance(inv, dict):
             raise HTTPException(400, "token and inventory are required")
-        result = registry.join(token, inv, origin=_origin(request))
+        origin = _origin(request)
+        if guesses.blocked(origin):
+            raise HTTPException(429, "too many wrong join codes; wait 15 minutes")
+        result = registry.join(token, inv, origin=origin)
         if result is None:
+            guesses.failed(origin)
             raise HTTPException(403, "join link expired or already used")
         if result == "full":
             raise HTTPException(429, "too many join requests are waiting for an answer")
