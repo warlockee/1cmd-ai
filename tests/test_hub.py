@@ -1515,3 +1515,57 @@ def test_reattached_run_is_followed_by_a_fresh_server(fake):
     assert _wait(lambda: len(lines()) == 3), lines()
     calls = lines()
     assert "--continue" not in calls[0] and "--continue" in calls[1] and "--continue" not in calls[2]
+
+
+# -- disk guard ---------------------------------------------------------------
+
+def _diskhome(tmp_path, now):
+    from pathlib import Path
+    h = tmp_path / "h"
+    ver = h / ".local/share/claude/versions"
+    ver.mkdir(parents=True)
+    (ver / "2.1.336").write_bytes(b"x" * 1000)
+    (ver / "2.1.72").write_bytes(b"x" * 1000)
+    (h / ".local/bin").mkdir(parents=True)
+    (h / ".local/bin/claude").symlink_to(ver / "2.1.336")
+    (h / ".claude/downloads").mkdir(parents=True)
+    (h / ".claude/downloads/claude-2.1.72-linux-x64").write_bytes(b"x" * 500)
+    (h / ".cache/uv/wheels").mkdir(parents=True)
+    (h / ".cache/uv/wheels/a.whl").write_bytes(b"x" * 300)
+    proj = h / ".claude/projects/-home-ops"
+    proj.mkdir(parents=True)
+    for name, age_days in (("new.jsonl", 0), ("week.jsonl", 7), ("old.jsonl", 40)):
+        f = proj / name
+        f.write_text("{}")
+        os.utime(f, (now - age_days * 86400,) * 2)
+    (h / ".claude/settings.json").write_text("{}")
+    return h, proj
+
+
+def test_diskguard_removes_waste_and_old_transcripts(tmp_path, monkeypatch):
+    from onecmd.hub import diskguard
+    now = 2_000_000_000.0
+    h, proj = _diskhome(tmp_path, now)
+    monkeypatch.setattr(diskguard, "used", lambda path="/": 0.5)
+    rep = diskguard.clean(h, now=now)
+    assert (h / ".local/share/claude/versions/2.1.336").exists()          # in use
+    assert not (h / ".local/share/claude/versions/2.1.72").exists()
+    assert list((h / ".claude/downloads").iterdir()) == []
+    assert not (h / ".cache/uv").exists()
+    assert sorted(p.name for p in proj.iterdir()) == ["new.jsonl", "week.jsonl"]
+    assert (h / ".claude/settings.json").exists()
+    assert rep.freed >= 1800 and diskguard.notice(rep) is None             # not full: quiet
+
+
+def test_diskguard_under_pressure_keeps_only_recent_and_tells_you(tmp_path, monkeypatch):
+    from onecmd.hub import diskguard
+    now = 2_000_000_000.0
+    h, proj = _diskhome(tmp_path, now)
+    levels = iter([0.88, 0.60])
+    monkeypatch.setattr(diskguard, "used", lambda path="/": next(levels))
+    rep = diskguard.clean(h, now=now)
+    assert [p.name for p in proj.iterdir()] == ["new.jsonl"]
+    msg = diskguard.notice(rep)
+    assert "88% full" in msg and "Now 60%" in msg and "Still" not in msg
+    rep.after = 0.95
+    assert "Still nearly full" in diskguard.notice(rep)

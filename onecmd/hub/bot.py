@@ -53,6 +53,7 @@ WARNED_KEY = "hub.auth.warned_for"
 LOGGED_OUT_KEY = "hub.auth.logged_out_notified"
 WARN_HOURS = 24.0
 RC_INTERVAL = 30.0
+DISK_INTERVAL = 600.0
 AUTH_INTERVAL = 1800.0
 OFFLINE_AFTER = 180.0     # a machine is reported offline after this long without a check-in
 
@@ -700,14 +701,31 @@ class Hub:
         return (f"Claude login on the hub expires in {_fmt_duration(left * 3600)}. "
                 "Send .login to renew it now.")
 
+    def disk_notices(self) -> list[str]:
+        from onecmd.hub import diskguard
+        try:
+            rep = diskguard.clean(claude_bin=self._claude)
+        except Exception:
+            log.exception("disk cleanup failed")
+            return []
+        if rep.removed:
+            log.info("disk cleanup freed %d bytes (%d items); %.0f%% -> %.0f%%",
+                     rep.freed, len(rep.removed), rep.before * 100, rep.after * 100)
+        msg = diskguard.notice(rep)
+        return [msg] if msg else []
+
     async def monitor(self, connector: Any) -> None:
         self.bind(connector)
         last_auth = 0.0
+        last_disk = 0.0
         loop = asyncio.get_running_loop()
         while True:
             try:
                 events = await asyncio.to_thread(self._sup.tick)
                 events += self.machine_notices()
+                if loop.time() - last_disk >= DISK_INTERVAL or last_disk == 0.0:
+                    last_disk = loop.time()
+                    events += await asyncio.to_thread(self.disk_notices)
                 if loop.time() - last_auth >= AUTH_INTERVAL or last_auth == 0.0:
                     last_auth = loop.time()
                     status = await asyncio.to_thread(claude_cli.auth_status, self._claude)

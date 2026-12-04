@@ -170,3 +170,13 @@ machine secret travel over this address.
 - The login relay depends on what `claude auth login` prints (a sign-in URL,
   then a "Paste code" prompt). If an update changes that, `.login` reports the
   raw screen and `.screen login` / `.keys login <code>` still work.
+
+## Disk
+
+The hub cleans up after itself every 10 minutes: Claude's leftover installer
+downloads, Claude versions other than the one in use, uv's package cache, and
+conversation transcripts older than 30 days. If the disk is over 85% full it also
+removes transcripts older than 3 days and tells you in Telegram; over 90% after
+cleaning, it warns you that something else is using the space. System logs are
+outside the hub's reach: cap them once with
+`printf '[Journal]\nSystemMaxUse=200M\n' | sudo tee /etc/systemd/journald.conf.d/1cmd.conf && sudo systemctl restart systemd-journald`.
