@@ -14,6 +14,7 @@ Commands (owner only):
   .invite [reset|off] reusable join line; machines using it wait for your approval
   .approve <machine> / .deny <machine>
   .machines          machines that have joined
+  .rename <machine> <new name>
   .forget <machine>  remove a machine
   .restart <name>    restart one Remote Control session
   .screen <name>     show what is on that session's screen (also: login)
@@ -55,6 +56,7 @@ HELP = (
     ".join — add a machine (gives you one line to paste on it)\n"
     ".invite — reusable join line (each machine then needs your OK)\n"
     ".machines — machines in this hub\n"
+    ".rename <machine> <new name> — rename a machine\n"
     ".forget <machine> — remove a machine\n"
     ".add <name> <folder> — new session in that folder\n"
     ".remove <name> — stop and forget a session\n"
@@ -199,6 +201,16 @@ class Hub:
             await self._say(connector, chat_id, self._decide(cmd == ".approve", rest))
         elif cmd == ".machines":
             await self._say(connector, chat_id, self._format_machines())
+        elif cmd == ".rename":
+            old, _, new = rest.partition(" ")
+            new = new.strip().lower()
+            if self._registry is None or not old or not new:
+                await self._say(connector, chat_id, "Usage: .rename <machine> <new name>")
+                return
+            problem = self._registry.rename(old, new)
+            if problem is None and old in self._was_online:
+                self._was_online[new] = self._was_online.pop(old)
+            await self._say(connector, chat_id, problem or f"{old} is now {new}.")
         elif cmd == ".forget":
             if self._registry is not None and rest and self._registry.forget(rest):
                 self._was_online.pop(rest, None)

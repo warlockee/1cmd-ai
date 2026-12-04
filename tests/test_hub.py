@@ -892,3 +892,25 @@ async def test_wrong_codes_get_blocked_over_http(live_hub):
     assert "too many wrong join codes" in await asyncio.to_thread(get, good)
     assert await asyncio.to_thread(join, good) == 429
     assert reg.token_valid(good) and reg.list() == []
+
+
+async def test_rename_machine(tmp_path):
+    clock = Clock()
+    reg = Registry(str(tmp_path / "m.sqlite"), clock=clock)
+    store = Store(str(tmp_path / "s.sqlite"))
+    hub = Hub(store, Supervisor((), "claude", store), "claude", owner_id=1, registry=reg,
+              public_url="https://h.example")
+    c = FakeConnector()
+    m, secret = reg.join(reg.new_token(), INV)
+    reg.join(reg.new_token(), {"hostname": "other"})
+    hub.machine_notices()
+    await hub.on_message(c, "1", "1", ".rename gpu-box GPU-6000")
+    assert c.sent[-1][1] == "gpu-box is now gpu-6000."
+    assert reg.authenticate(f"{m.id}.{secret}") == m.id            # same machine, same secret
+    assert sorted(x.name for x in reg.list()) == ["gpu-6000", "other"]
+    for bad, why in ((".rename gpu-6000 other", "already"), (".rename gpu-6000 bad_name!", "Names:"),
+                     (".rename nope x", "No machine"), (".rename gpu-6000", "Usage")):
+        await hub.on_message(c, "1", "1", bad)
+        assert why in c.sent[-1][1]
+    clock.t += 400                                                 # offline notice uses the new name
+    assert sorted(hub.machine_notices())[0].startswith("gpu-6000 went offline")

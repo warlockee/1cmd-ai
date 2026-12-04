@@ -29,6 +29,7 @@ CODE_LEN = 5
 FAIL_WINDOW = 15 * 60
 FAILS_PER_ORIGIN = 10         # wrong codes from one address per window
 FAILS_TOTAL = 200             # wrong codes from everyone per window
+_VALID_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,27}$")
 _NAME_OK = re.compile(r"[^a-z0-9-]+")
 
 
@@ -275,6 +276,17 @@ class Registry:
                 data = {}
             out.append(Machine(mid, name, joined, seen, data, bool(approved), origin))
         return out
+
+    def rename(self, old: str, new: str) -> str | None:
+        """Rename a machine.  Returns None on success, else why not."""
+        if not _VALID_NAME.match(new):
+            return "Names: lowercase letters, digits and '-', starting with a letter or digit (max 28)."
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM machines WHERE name = ?", (new,)).fetchone():
+                return f"There is already a machine named {new}."
+            cur = self._conn.execute("UPDATE machines SET name = ? WHERE name = ?", (new, old))
+            self._conn.commit()
+        return None if cur.rowcount == 1 else f"No machine named {old!r}. See .machines"
 
     def forget(self, name: str) -> bool:
         with self._lock:
