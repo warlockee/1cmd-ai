@@ -92,8 +92,10 @@ the Approve button (or `.approve` / `.deny`).
 
 ### Resource dashboard
 
-`.dash` replies with a sign-in link; opening it shows every machine with live
-CPU, memory, disk and per-GPU compute and memory, refreshed every 10 seconds,
+`.dash` replies with a sign-in link; opening it shows the pool as a board: one
+row per machine, every GPU drawn as a cell (orange while computing, grey when
+its memory is held but idle, dashed when free), with CPU, memory and disk beside
+it and what needs attention named at the top. It refreshes every 10 seconds,
 and keeps that browser signed in for 30 days. The link works once, for 10
 minutes. `.dash signout` ends every browser session. `.machines` shows the
 same usage as one line per machine. Each machine card has its labels with a × to remove one and **+ label** to
