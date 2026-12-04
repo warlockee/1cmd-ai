@@ -12,6 +12,8 @@
 """
 from __future__ import annotations
 
+import logging
+
 import json
 import re
 import shlex
@@ -28,6 +30,8 @@ from onecmd.hub.jobs import Broker
 from onecmd.hub.tunnel import CHUNK, Tunnels
 from onecmd.hub.machines import (DASH_SESSION_TTL, HEARTBEAT_INTERVAL, GuessLimiter, Machine,
                                  Registry)
+
+log = logging.getLogger(__name__)
 
 AGENT_FILE = Path(__file__).parent.parent / "agent" / "agent.py"
 MAX_BODY = 64 * 1024
@@ -222,6 +226,34 @@ def create_app(registry: Registry, public_url: str,
                     for m in registry.list()]
         return JSONResponse({"machines": machines, "pending": len(registry.list(pending=True)),
                              "update_cmd": update_cmd}, headers=_NO_STORE)
+
+    @app.post("/dash/labels")
+    async def dash_labels(request: Request):
+        """Add or remove a machine's labels from the dashboard.
+
+        Signed-in browser only. Requiring a JSON body and a custom header means a
+        page on another site cannot make the browser send this (that would need a
+        CORS preflight, which the hub never allows); the session cookie is also
+        SameSite=Lax, and a foreign Origin is refused outright.
+        """
+        from fastapi.responses import JSONResponse
+        if not _signed_in(request):
+            return JSONResponse({"error": "Signed out. Send .dash to your bot."}, status_code=401)
+        origin = request.headers.get("origin")
+        if (request.headers.get("x-1cmd") != "1"
+                or not request.headers.get("content-type", "").startswith("application/json")
+                or (origin and origin.rstrip("/") != base)):
+            return JSONResponse({"error": "refused"}, status_code=403)
+        data = await _json(request)
+        name, add, remove = data.get("name"), data.get("add") or [], data.get("remove") or []
+        if (not isinstance(name, str) or not isinstance(add, list) or not isinstance(remove, list)
+                or not all(isinstance(x, str) for x in add + remove) or len(add) + len(remove) > 16):
+            return JSONResponse({"error": "bad request"}, status_code=400)
+        result = registry.label(name, [a.strip() for a in add if a.strip()], remove)
+        if isinstance(result, str):
+            return JSONResponse({"error": result}, status_code=400)
+        log.info("dashboard: labels of %s are now %s", name, list(result))
+        return JSONResponse({"labels": list(result)}, headers=_NO_STORE)
 
     async def _json(request: Request) -> dict[str, Any]:
         raw = await request.body()

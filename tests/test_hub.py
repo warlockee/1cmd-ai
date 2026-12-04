@@ -1607,3 +1607,35 @@ def test_join_uses_the_auto_name(tmp_path):
     a, _ = reg.join(reg.new_token(), inv)
     b, _ = reg.join(reg.new_token(), inv)
     assert (a.name, b.name) == ("a800x8", "a800x8-2")
+
+
+async def test_dashboard_edits_labels(live_hub):
+    import asyncio, json
+    hub, conn, reg, url = live_hub
+    get = lambda *a, **k: asyncio.to_thread(_http, *a, **k)
+    m, _ = reg.join(reg.new_token(), INV)
+    await hub.on_message(conn, "1", "1", ".dash")
+    link = conn.sent[-1][1].split("\n")[0]
+    sid = (await get(link, method="POST", data=b""))[2]["Set-Cookie"].split(";")[0]
+    ok = {"Cookie": sid, "Content-Type": "application/json", "X-1cmd": "1"}
+    post = lambda body, headers=ok: get(url + "/dash/labels", method="POST",
+                                        data=json.dumps(body).encode(), headers=headers)
+
+    status, body, _ = await post({"name": m.name, "add": ["Project-Alpha", "公司"]})
+    assert status == 200 and json.loads(body)["labels"] == ["project-alpha", "公司"]
+    status, body, _ = await post({"name": m.name, "remove": ["公司"]})
+    assert json.loads(body)["labels"] == ["project-alpha"]
+    assert reg.list()[0].labels == ("project-alpha",)
+
+    assert (await post({"name": "nope", "add": ["x"]}))[0] == 400
+    status, body, _ = await post({"name": m.name, "add": ["bad label!"]})
+    assert status == 400 and "letters" in json.loads(body)["error"]
+    assert (await post({"name": m.name, "add": "x"}))[0] == 400
+    # Not signed in, or a request another site could make the browser send: refused.
+    assert (await post({"name": m.name, "add": ["x"]}, {k: v for k, v in ok.items() if k != "Cookie"}))[0] == 401
+    assert (await post({"name": m.name, "add": ["x"]}, {k: v for k, v in ok.items() if k != "X-1cmd"}))[0] == 403
+    assert (await post({"name": m.name, "add": ["x"]}, dict(ok, **{"Content-Type": "text/plain"})))[0] == 403
+    assert (await post({"name": m.name, "add": ["x"]}, dict(ok, Origin="https://evil.example")))[0] == 403
+    assert reg.list()[0].labels == ("project-alpha",)
+    page = (await get(url + "/dash", headers={"Cookie": sid}))[1]
+    assert "+ label" in page and "innerHTML" not in page

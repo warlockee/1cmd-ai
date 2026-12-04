@@ -65,11 +65,19 @@ code{font:12px ui-monospace,Menlo,monospace;background:var(--plane);padding:2px 
 .tags{display:flex;gap:4px;flex-wrap:wrap;margin:0 0 8px}
 .tag{font-size:11px;padding:1px 7px;border-radius:999px;box-shadow:0 0 0 1px var(--ring);color:var(--ink2)}
 .empty{color:var(--ink2);padding:32px 0;text-align:center}
+.tag{display:inline-flex;align-items:center;gap:2px}
+.tag button,.addtag{font:inherit;border:0;background:none;color:var(--ink2);cursor:pointer;padding:0 2px}
+.tag button:hover,.addtag:hover{color:var(--ink)}
+.addtag{font-size:11px;padding:1px 7px;border-radius:999px;box-shadow:0 0 0 1px var(--ring) inset;opacity:.8}
+.tagin{font:inherit;font-size:12px;padding:1px 7px;border-radius:999px;border:0;box-shadow:0 0 0 1px var(--fill);
+  background:var(--surface);color:var(--ink);width:9rem;outline:none}
+.tagerr{color:var(--crit);font-size:11px;width:100%}
 </style></head><body><main>
 <header><h1>Machines</h1><span id="stamp"></span></header>
 <nav class="filters" id="filters" aria-label="Filter by label"></nav>
 <section class="kpis" id="kpis"></section>
 <section class="grid" id="grid"></section>
+<datalist id="known-labels"></datalist>
 </main>
 <script>
 "use strict";
@@ -89,8 +97,7 @@ function card(m,updateCmd){const c=$("article","card"+(m.online?" on":" off"));
   const top=$("div","top");top.append($("span","name",m.name));
   const st=$("span","state");st.append($("span","dot"),document.createTextNode(m.online?"online":"offline · last seen "+ago(m.last_seen_ago)+" ago"));
   top.append(st);c.append(top,$("div","hw",hw(m.inventory||{})));
-  if((m.labels||[]).length||m.exec_ok===false){const t=$("div","tags");(m.labels||[]).forEach(l=>t.append($("span","tag",l)));
-    if(m.exec_ok===false)t.append($("span","tag","commands off"));c.append(t)}
+  c.append(tags(m));
   const u=m.metrics;
   if(!u){const n=$("div","note");n.append(document.createTextNode("No live usage yet. Update its agent once: "),$("code",null,updateCmd));c.append(n);return c}
   const dp=pct(u.disk_used_gb,u.disk_total_gb),mp=pct(u.mem_used_mb,u.mem_total_mb);
@@ -112,7 +119,29 @@ function card(m,updateCmd){const c=$("article","card"+(m.online?" on":" off"));
       const tip="GPU "+x.index+": "+x.util+"% compute, "+gb(x.mem_used_mb||0)+" of "+gb(x.mem_total_mb||0)+" GB memory"+(x.temp_c!=null?", "+x.temp_c+"°C":"");
       k.title=two.title=f.title=tip;rows.append(k,two,f)})}
   c.append(rows);return c}
-let pick=localStorage.getItem("label")||"",last=null;
+let pick=localStorage.getItem("label")||"",last=null,editing=false;
+async function setLabels(name,add,remove){
+  const r=await fetch("/dash/labels",{method:"POST",headers:{"Content-Type":"application/json","X-1cmd":"1"},
+    body:JSON.stringify({name,add,remove})});
+  let d={};try{d=await r.json()}catch(e){}
+  if(!r.ok)throw new Error(d.error||"Could not save ("+r.status+")");
+  return d.labels}
+function allLabels(){return last?[...new Set(last.machines.flatMap(m=>m.labels||[]))].sort():[]}
+function tags(m){const t=$("div","tags");
+  (m.labels||[]).forEach(l=>{const s=$("span","tag",l);const x=$("button",null,"×");
+    x.title="Remove label "+l;x.setAttribute("aria-label","Remove label "+l);
+    x.onclick=async()=>{try{await setLabels(m.name,[],[l])}catch(e){alert(e.message)}tick()};s.append(x);t.append(s)});
+  if(m.exec_ok===false)t.append($("span","tag","commands off"));
+  const add=$("button","addtag","+ label");add.title="Add a label, e.g. a project name";
+  add.onclick=()=>{editing=true;const i=$("input","tagin");i.placeholder="project or label";i.maxLength=20;
+    i.setAttribute("list","known-labels");i.setAttribute("aria-label","New label for "+m.name);
+    const dl=document.getElementById("known-labels");dl.replaceChildren(...allLabels().filter(l=>!(m.labels||[]).includes(l)).map(l=>{const o=$("option");o.value=l;return o}));
+    let done=false;const finish=async(save)=>{if(done)return;done=true;const v=i.value.trim();
+      if(save&&v){try{await setLabels(m.name,[v],[])}catch(e){editing=false;i.replaceWith(add);t.append($("div","tagerr",e.message));return}}
+      editing=false;tick()};
+    i.onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();finish(true)}else if(e.key==="Escape")finish(false)};
+    i.onblur=()=>finish(true);add.replaceWith(i);i.focus()};
+  t.append(add);return t}
 function filters(d){const all=[...new Set(d.machines.flatMap(m=>m.labels||[]))].sort();
   if(pick&&pick!=="-"&&!all.includes(pick))pick="";
   const f=document.getElementById("filters");if(!all.length){f.replaceChildren();return}
@@ -135,9 +164,9 @@ function render(d){last=d;filters(d);
   if(!ms.length){g.replaceChildren($("div","empty",d.machines.length?"No machines with this label.":"No machines yet. Send .join or .invite to your bot."));return}
   g.replaceChildren(...ms.map(m=>card(m,d.update_cmd)));
   document.getElementById("stamp").textContent="updated "+new Date().toLocaleTimeString()}
-async function tick(){try{const r=await fetch("/dash/data",{cache:"no-store"});
+async function tick(){if(editing)return;try{const r=await fetch("/dash/data",{cache:"no-store"});
   if(r.status===401){document.getElementById("stamp").textContent="signed out — send .dash to your bot";return}
-  render(await r.json())}catch(e){document.getElementById("stamp").textContent="cannot reach the hub; retrying"}}
+  const d=await r.json();if(!editing)render(d)}catch(e){document.getElementById("stamp").textContent="cannot reach the hub; retrying"}}
 tick();setInterval(tick,10000);
 </script></body></html>
 """

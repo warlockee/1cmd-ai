@@ -87,7 +87,9 @@ the Approve button (or `.approve` / `.deny`).
 CPU, memory, disk and per-GPU compute and memory, refreshed every 10 seconds,
 and keeps that browser signed in for 30 days. The link works once, for 10
 minutes. `.dash signout` ends every browser session. `.machines` shows the
-same usage as one line per machine. When a machine's disk passes 90% full the
+same usage as one line per machine. Each machine card has its labels with a × to remove one and **+ label** to
+add one (e.g. a project name; known labels are suggested); the chips above the
+cards filter by label. When a machine's disk passes 90% full the
 bot tells you once (again only after it has dropped below 85%).
 
 Agents report usage with each check-in and replace themselves when the hub
