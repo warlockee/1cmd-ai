@@ -152,6 +152,32 @@ fi
 echo
 "$HUB" check || true
 echo
+
+# A running service is not enough: make sure the hub actually answers.
+if [ "${ONECMD_NO_START:-}" != 1 ] && grep -q '^public_url' "$DIR/hub.toml" 2>/dev/null; then
+  if ! "$VENV/bin/python" - "$DIR/hub.toml" <<'PY'
+import sys, time, tomllib, urllib.request, urllib.error
+cfg = tomllib.load(open(sys.argv[1], "rb"))
+host, _, port = str(cfg.get("listen", "127.0.0.1:8787")).rpartition(":")
+host = "127.0.0.1" if host in ("", "0.0.0.0") else host.strip("[]")
+url, last = f"http://{host}:{port}/agent.py", ""
+for _ in range(45):
+    try:
+        if urllib.request.urlopen(url, timeout=3).status == 200:
+            sys.exit(0)
+    except urllib.error.HTTPError as e:
+        last = f"HTTP {e.code}"
+    except Exception as e:
+        last = str(e)
+    time.sleep(1)
+print(f"{url}: {last}")
+sys.exit(1)
+PY
+  then
+    echo "FAIL: the hub is running but not answering requests. See: journalctl --user -u onecmd-hub -n 50" >&2
+    exit 1
+  fi
+fi
 if [ -n "$PAIR" ]; then
   say "Last step: open Telegram and send your bot this code:  $PAIR"
   echo "    Then:  .add <name> <folder>   e.g.  .add face ~/apps/face"

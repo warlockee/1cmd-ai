@@ -30,6 +30,9 @@ dependencies = [
     "qrcode>=7.0",
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.27.0",
+    # FastAPI turns its OpenTelemetry hooks on whenever opentelemetry-api is installed,
+    # and 1.46.0 changed get_logger(): every request then fails with HTTP 500.
+    "opentelemetry-api<1.46",
 ]
 
 [project.urls]
