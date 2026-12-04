@@ -182,6 +182,29 @@ machine secret travel over this address.
   then a "Paste code" prompt). If an update changes that, `.login` reports the
   raw screen and `.screen login` / `.keys login <code>` still work.
 
+## The pool, for agents
+
+On the hub host, `1cmd` describes every joined machine as one pool of compute,
+so an agent (or you) can ask what is free and run there without choosing a
+machine by hand.
+
+| Command | What it does |
+|---|---|
+| `1cmd ls [label] [--json]` | Free GPUs and their memory, CPU, free memory and disk, labels |
+| `1cmd pick [filters] [--json]` | Name a machine (and GPU indices) that fits |
+| `1cmd run [filters] -- <command>` | Pick one and run the command there, with `CUDA_VISIBLE_DEVICES` set |
+| `1cmd mcp` | The same as MCP tools on stdio: `pool_list`, `pool_pick`, `pool_run` |
+
+Filters: `--gpus N`, `--vram GB` (free, per GPU), `--model h100`, `--mem GB`,
+`--disk GB`, `--label L`, `--on <machine>`. Usage is as of each machine's last
+check-in (every 30 s). A pick holds its GPUs for two minutes so jobs started
+close together land on different ones; it is a courtesy between picks, not a
+scheduler, and does not stop anyone using a GPU directly.
+
+The hub registers the MCP server with Claude Code on its own host. For any
+other MCP client on the hub, the command is `~/.1cmd/venv/bin/1cmd mcp`. Each
+session folder gets a `CLAUDE.md` and an `AGENTS.md` describing these commands.
+
 ## Disk
 
 The hub cleans up after itself every 10 minutes: Claude's leftover installer

@@ -223,8 +223,31 @@ class Registry:
             self._conn.execute("ALTER TABLE machines ADD COLUMN metrics TEXT")
         self._conn.executescript(
             "CREATE TABLE IF NOT EXISTS dash_tokens(token_hash TEXT PRIMARY KEY, expires_at REAL);"
-            "CREATE TABLE IF NOT EXISTS dash_sessions(sid_hash TEXT PRIMARY KEY, expires_at REAL);")
+            "CREATE TABLE IF NOT EXISTS dash_sessions(sid_hash TEXT PRIMARY KEY, expires_at REAL);"
+            "CREATE TABLE IF NOT EXISTS gpu_claims(machine_id TEXT, gpu INTEGER, expires_at REAL,"
+            " PRIMARY KEY(machine_id, gpu));")
         self._conn.commit()
+
+    # -- short GPU claims, so two picks made close together do not collide ------
+
+    def claim_gpus(self, machine_id: str, gpus: list[int], ttl: float = 120.0) -> None:
+        """Hold GPUs for a moment: a job just sent there has not shown up in usage yet."""
+        now = self._clock()
+        with self._lock:
+            self._conn.execute("DELETE FROM gpu_claims WHERE expires_at < ?", (now,))
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO gpu_claims(machine_id, gpu, expires_at) VALUES(?,?,?)",
+                [(machine_id, int(g), now + ttl) for g in gpus])
+            self._conn.commit()
+
+    def claimed_gpus(self) -> dict[str, set[int]]:
+        out: dict[str, set[int]] = {}
+        with self._lock:
+            rows = self._conn.execute("SELECT machine_id, gpu FROM gpu_claims WHERE expires_at >= ?",
+                                      (self._clock(),)).fetchall()
+        for mid, gpu in rows:
+            out.setdefault(mid, set()).add(gpu)
+        return out
 
     # -- dashboard login (link from the bot -> browser session) -----------------
 

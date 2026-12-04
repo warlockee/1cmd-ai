@@ -68,6 +68,8 @@ async def _run(cfg: HubConfig, claude: str) -> None:
         from onecmd.hub import fleetkey
         fleet_pubkey = fleetkey.ensure_key()
         fleetkey.ensure_ssh_config()
+        if claude:
+            fleetkey.ensure_mcp(claude)
     hub = Hub(store, sup, claude, owner_id=cfg.owner_id, pair_code=cfg.pair_code,
               registry=registry, public_url=cfg.public_url, broker=broker,
               fleet_pubkey=fleet_pubkey)

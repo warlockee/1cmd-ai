@@ -71,16 +71,34 @@ def install_command(pubkey: str) -> str:
             f"echo {q} >> ~/.ssh/authorized_keys) && echo ok")
 
 
-SESSION_GUIDE = """# Working on the fleet from this session
+SESSION_GUIDE = """# The compute pool
 
-This folder is on the 1cmd hub. The hub reaches every machine in the fleet,
-including ones behind NAT or a VPN, through its agents.
+This folder is on the 1cmd hub. Every machine the owner has joined is one pool
+of compute you can use from here, including machines behind NAT or a VPN.
 
-- `1cmd ls` lists machines, the user to log in as, and whether they are online.
-- `1cmd ssh <machine>` opens a shell on one; `1cmd ssh <machine> <command>`
-  runs one command there, e.g. `1cmd ssh cn-a800x8 nvidia-smi`.
-- Files: `scp -o ProxyCommand="1cmd connect %h" file <user>@m-<machine>:path`,
-  or simply `ssh <user>@m-<machine>` / `scp ... <user>@m-<machine>:...`.
+See what is free (usage is at most about 30 seconds old):
+
+    1cmd ls                 # free GPUs and their memory, CPU, memory, disk, labels
+    1cmd ls --json          # the same, for parsing; `1cmd ls <label>` filters
+
+Run where it fits, without choosing a machine yourself:
+
+    1cmd run --gpus 2 -- python train.py       # CUDA_VISIBLE_DEVICES is set for you
+    1cmd run --gpus 1 --vram 40 --label llm-train -- ./eval.sh
+    1cmd pick --gpus 4 --model h100            # only name a machine that fits
+
+Filters: --gpus N, --vram GB (free, per GPU), --model, --mem GB, --disk GB,
+--label, --on <machine>. A pick holds its GPUs for two minutes, so jobs you
+start one after another land on different GPUs.
+
+Work on one machine directly:
+
+    1cmd ssh <machine>                 # a shell
+    1cmd ssh <machine> <command>       # one command
+    scp file <user>@m-<machine>:path   # files; rsync works the same way
+
+Start anything long detached (tmux or nohup) and check back on it. The same
+pool is available as MCP tools (pool_list, pool_pick, pool_run) via `1cmd mcp`.
 
 Some machines belong to other organisations (for example a company lab).
 Read before you change anything there, prefer non-destructive commands, and
@@ -89,10 +107,26 @@ services.
 """
 
 
+def ensure_mcp(claude_bin: str, cli: str | None = None) -> None:
+    """Register the pool's MCP server with Claude Code on this host (once)."""
+    cli = cli or str(Path(sys.executable).parent / "1cmd")
+    try:
+        if subprocess.run([claude_bin, "mcp", "get", "1cmd"], capture_output=True, timeout=30).returncode == 0:
+            return
+        r = subprocess.run([claude_bin, "mcp", "add", "--scope", "user", "1cmd", "--", cli, "mcp"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            log.warning("could not register the 1cmd MCP server: %s", (r.stderr or r.stdout).strip()[:200])
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("could not register the 1cmd MCP server: %s", exc)
+
+
 def write_session_guide(folder: str) -> None:
-    path = Path(folder) / "CLAUDE.md"
-    if not path.exists():
-        try:
-            path.write_text(SESSION_GUIDE)
-        except OSError as exc:
-            log.warning("could not write %s: %s", path, exc)
+    # CLAUDE.md for Claude Code, AGENTS.md for Codex and others; never overwrite yours.
+    for name in ("CLAUDE.md", "AGENTS.md"):
+        path = Path(folder) / name
+        if not path.exists():
+            try:
+                path.write_text(SESSION_GUIDE)
+            except OSError as exc:
+                log.warning("could not write %s: %s", path, exc)

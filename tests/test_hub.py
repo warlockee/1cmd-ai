@@ -1435,7 +1435,8 @@ async def test_add_trusts_the_folder_and_writes_the_guide(fake):
     work = fake / "proj"
     work.mkdir()
     await hub.on_message(c, "1", "1", f".add a {work}")
-    assert (work / "CLAUDE.md").read_text().startswith("# Working on the fleet")
+    assert (work / "CLAUDE.md").read_text().startswith("# The compute pool")
+    assert (work / "AGENTS.md").read_text() == (work / "CLAUDE.md").read_text()
     assert _wait(lambda: "Trust" in tmuxctl.capture(tmux_name("a")))
     assert sup.tick() == []                                     # answered, nothing to ask you
     assert _wait(lambda: "Remote Control active" in tmuxctl.capture(tmux_name("a")))
@@ -1641,3 +1642,123 @@ async def test_dashboard_edits_labels(live_hub):
     assert reg.list()[0].labels == ("project-alpha",)
     page = (await get(url + "/dash", headers={"Cookie": sid}))[1]
     assert "+ label" in page and "innerHTML" not in page
+
+
+# -- the pool: ls / pick / run / MCP --------------------------------------------
+
+def _pool(tmp_path):
+    reg = Registry(str(tmp_path / "pool.sqlite"))
+    g = lambda model, n: [{"name": model, "vram_mb": 81920}] * n
+    busy = {"util": 97, "mem_used_mb": 70000, "mem_total_mb": 81920}
+    idle = {"util": 0, "mem_used_mb": 300, "mem_total_mb": 81920}
+    specs = [("big", g("NVIDIA H100 80GB HBM3", 4), [busy, idle, idle, idle], ["train"]),
+             ("small", g("NVIDIA A100-SXM4-80GB", 2), [busy, idle], []),
+             ("cpu", [], [], ["web"])]
+    for host, gpus, usage, labels in specs:
+        m, _ = reg.join(reg.new_token(), {"hostname": host, "cpus": 32, "user": "u", "gpus": gpus})
+        reg.rename(m.name, host)
+        reg.heartbeat(m.id, None, {"cpu": 5, "mem_used_mb": 8000, "mem_total_mb": 64000, "disk_used_gb": 100,
+                                    "disk_total_gb": 500, "gpus": [dict(u, index=i) for i, u in enumerate(usage)]})
+        if labels:
+            reg.label(host, labels)
+    return reg
+
+
+def test_pool_snapshot_and_pick(tmp_path):
+    from onecmd.hub import pool
+    reg = _pool(tmp_path)
+    snap = {m["name"]: m for m in pool.snapshot(reg)}
+    assert (snap["big"]["gpus_free"], snap["big"]["gpus_total"], snap["cpu"]["gpus_total"]) == (3, 4, 0)
+    assert snap["big"]["gpus"][1] == {"index": 1, "model": "h100", "free": True, "held": False,
+                                      "util_pct": 0, "vram_free_gb": 79.7, "vram_total_gb": 80.0}
+    assert snap["big"]["mem_free_gb"] == 54.7 and snap["big"]["disk_free_gb"] == 400
+    s = pool.snapshot(reg)
+    assert pool.pick(s, gpus=1)[0]["name"] == "small"              # best fit keeps the big box whole
+    m, idx = pool.pick(s, gpus=2)
+    assert (m["name"], idx) == ("big", [1, 2])
+    assert pool.pick(s, gpus=1, model="h100")[0]["name"] == "big"
+    assert pool.pick(s, label="web")[0]["name"] == "cpu"
+    assert pool.pick(s, name="small")[0]["name"] == "small"
+    assert "without enough free GPUs" in pool.pick(s, gpus=4)
+    assert "short of memory" in pool.pick(s, mem_gb=500)
+    assert pool.pick(s, name="nope") == "no machine named 'nope'"
+    reg.set_exec("small", False)
+    assert pool.pick(pool.snapshot(reg), gpus=1)[0]["name"] == "big"
+    table = pool.table(pool.snapshot(reg))
+    assert "3/4 h100" in table and "access off" in table and "80 GB each" in table
+
+
+def test_pool_claims_spread_picks_and_expire(tmp_path):
+    from onecmd.hub import cli, pool
+    clock = Clock()
+    reg = _pool(tmp_path)
+    reg._clock = clock
+    for m in reg.list():
+        reg.heartbeat(m.id, None, None)
+    first = cli.choose(reg, gpus=1)
+    second = cli.choose(reg, gpus=1)
+    assert (first[0]["name"], first[1]) == ("small", [1]) and (second[0]["name"], second[1]) == ("big", [1])
+    assert cli.choose(reg, gpus=2)[1] == [2, 3]
+    assert isinstance(cli.choose(reg, gpus=1), str)                 # everything is held now
+    clock.t += 121
+    for m in reg.list():
+        reg.heartbeat(m.id, None, None)
+    assert cli.choose(reg, gpus=1, hold=False)[0]["name"] == "small"
+
+
+def test_cli_pool_commands(tmp_path, monkeypatch, capsys):
+    import json
+    from onecmd.hub import cli
+    _pool(tmp_path)
+    monkeypatch.setenv("ONECMD_MACHINES_DB", str(tmp_path / "pool.sqlite"))
+    assert cli.main(["ls"]) == 0 and "GPU FREE" in capsys.readouterr().out
+    assert cli.main(["ls", "train", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [m["name"] for m in data] == ["big"] and "id" not in data[0]
+    assert cli.main(["pick", "--gpus", "2", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"machine": "big", "gpus": [1, 2], "ssh": "1cmd ssh big"}
+    assert cli.main(["pick", "--gpus", "9"]) == 3 and "nothing in the pool fits" in capsys.readouterr().err
+    calls = []
+    monkeypatch.setattr(cli.os, "execvp", lambda f, argv: calls.append(argv))
+    assert cli.main(["run", "--gpus", "1", "--", "python", "train.py", "--name", "a b"]) == 0
+    # big's GPUs 1 and 2 are still held by the pick above, so this lands on its GPU 3.
+    assert calls == [["ssh", "u@m-big", "export CUDA_VISIBLE_DEVICES=3; python train.py --name 'a b'"]]
+    cli.main(["run", "--on", "cpu", "--", "df -h | tail -1"])
+    assert calls[-1] == ["ssh", "u@m-cpu", "df -h | tail -1"]
+    assert cli.main(["run", "--gpus", "1"]) == 2
+
+
+def test_mcp_server(tmp_path):
+    import io, json, types
+    from onecmd.hub import mcp
+    reg = _pool(tmp_path)
+    ask = lambda method, params=None, mid=1: mcp.handle({"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}}, reg)
+    init = ask("initialize", {"protocolVersion": "2025-06-18"})["result"]
+    assert init["protocolVersion"] == "2025-06-18" and "tools" in init["capabilities"]
+    assert mcp.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    assert [t["name"] for t in ask("tools/list")["result"]["tools"]] == ["pool_list", "pool_pick", "pool_run"]
+    listed = ask("tools/call", {"name": "pool_list", "arguments": {}})["result"]
+    assert not listed["isError"] and len(json.loads(listed["content"][0]["text"])) == 3
+    picked = ask("tools/call", {"name": "pool_pick", "arguments": {"gpus": 2}})["result"]
+    assert json.loads(picked["content"][0]["text"]) == {"machine": "big", "gpus": [1, 2]}
+    none = ask("tools/call", {"name": "pool_pick", "arguments": {"gpus": 8}})["result"]
+    assert none["isError"] and "Nothing in the pool fits" in none["content"][0]["text"]
+    assert ask("nope")["error"]["code"] == -32601
+
+    seen = []
+    def fake_run(argv, **kw):
+        seen.append((argv, kw["timeout"]))
+        return types.SimpleNamespace(returncode=0, stdout="x" * 50_000, stderr="")
+    text, bad = mcp.call("pool_run", {"command": "nvidia-smi", "gpus": 1, "timeout_s": 5}, reg, run=fake_run)
+    assert not bad and text.startswith("[big, GPU 3, exit 0]") and "characters cut" in text and len(text) < 31_000
+    assert seen == [(["ssh", "-o", "BatchMode=yes", "u@m-big", "export CUDA_VISIBLE_DEVICES=3; nvidia-smi"], 5)]
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+    text, bad = mcp.call("pool_run", {"command": "sleep 999", "machine": "cpu"}, reg, run=slow)
+    assert bad and "Still running on cpu after 120s" in text
+    assert mcp.call("pool_run", {"command": " "}, reg)[1]
+
+    out = io.StringIO()
+    mcp.serve(io.StringIO('{"jsonrpc":"2.0","id":7,"method":"ping"}\nnot json\n\n'), out)
+    replies = [json.loads(l) for l in out.getvalue().splitlines()]
+    assert replies[0] == {"jsonrpc": "2.0", "id": 7, "result": {}} and replies[1]["error"]["code"] == -32700
