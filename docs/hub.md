@@ -39,8 +39,7 @@ systemd) and prints a 6-digit pairing code.
 
 Re-running the installer upgrades the code and keeps the configuration.
 tmux and, if the machine has no Python 3.11+, a private Python (via uv) are
-installed for you. Until `1cmd.ai/hub.sh` is published, use the file from the
-repository: `curl -fsSL https://raw.githubusercontent.com/warlockee/1cmd-ai/<branch>/install-hub.sh | ONECMD_REF=<branch> bash`.
+installed for you.
 
 `~/.1cmd/hub.toml` is written by the installer; sessions added with `.add`
 live in `~/.1cmd/hub.sqlite`. You can still declare sessions in the file:
