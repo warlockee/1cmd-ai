@@ -30,6 +30,7 @@ class Tunnel:
         self.down_attached = asyncio.Event()
         self.up_attached = asyncio.Event()
         self.closed = asyncio.Event()
+        self.down_attached_peer = False     # for a machine-to-machine tunnel: the asking end attached
 
     def close(self) -> None:
         if not self.closed.is_set():

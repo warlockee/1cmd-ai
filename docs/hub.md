@@ -154,8 +154,35 @@ first start, and installs that key on every machine automatically when it joins
 or is approved, and again whenever `.exec <machine> on` is sent.
 A machine with commands turned off (`.exec <machine> off`) also refuses tunnels.
 
+After installing its key the hub checks that `1cmd ssh` really logs in. If it
+does not, it finds out why through the machine's agent (no ssh server, not
+listening on 22, root logins forbidden, key logins off, a group-writable home)
+and says so in Telegram. Commands keep working either way, so a Claude session
+on the hub can fix the cause itself with `1cmd exec`.
+
 The proxy listens on 127.0.0.1 only; a connection to it is already on the hub
 host, the trusted control plane.
+
+### Without ssh: `1cmd exec`
+
+`1cmd exec <machine> [-t secs] -- <command>` runs a command through the
+machine's agent, like `.run`, from the hub's shell. It needs no ssh at all, so
+it is how you (or an agent on the hub) repair a machine whose ssh does not work.
+`1cmd run` and the `pool_run` tool fall back to it by themselves when ssh cannot
+log in.
+
+### Machine to machine: `1cmd link`
+
+`1cmd link <from> [user@]<to>` lets one machine ssh to another, set up end to
+end through the agents: `<from>` gets a key of its own (`~/.ssh/id_1cmd_peer`),
+it is added to `authorized_keys` on `<to>`, and `<from>`'s `~/.ssh/config` gets
+a `Host <to>` block, so `ssh <to>`, `scp` and `rsync` work there. The block
+points at `<to>`'s own address when `<from>` can reach it (same LAN, VPN);
+otherwise at the hub, which relays the connection
+(`ProxyCommand python3 ~/.1cmd/agent.py connect <to>`) across any NAT. The hub
+relays only for links made this way, and only in that direction. `user@` picks
+another account on `<to>` (its agent must run as root). `1cmd links` lists
+them; `1cmd unlink <from> <to>` removes the key and the block again.
 
 For `.join` to work the hub needs an address machines can reach, with TLS:
 

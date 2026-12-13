@@ -16,6 +16,7 @@ import logging
 
 import json
 import re
+import secrets
 import shlex
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -72,6 +73,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+Environment=HOME=$HOME
 ExecStart=$PY $DIR/agent.py run
 Restart=on-failure
 RestartSec=10
@@ -164,7 +166,7 @@ def create_app(registry: Registry, public_url: str,
 
         @asynccontextmanager
         async def lifespan(_app):
-            srv = await start_proxy_server(proxy_host, proxy_port, registry, tunnels)
+            srv = await start_proxy_server(proxy_host, proxy_port, registry, tunnels, broker)
             try:
                 yield
             finally:
@@ -513,14 +515,17 @@ def create_app(registry: Registry, public_url: str,
         tun.down_attached.set()
 
         async def gen():
+            finished = False
             try:
                 while True:
                     chunk = await tun.to_machine.get()
-                    if chunk is None:
+                    if chunk is None:          # no more to send: a half-close, the answer may still come
+                        finished = True
                         return
                     yield chunk
             finally:
-                tun.close()
+                if not finished:
+                    tun.close()
         return StreamingResponse(gen(), media_type="application/octet-stream")
 
     @app.post("/api/tunnel/{tid}/up")
@@ -536,6 +541,85 @@ def create_app(registry: Registry, public_url: str,
                     tun.to_hub.put_nowait(chunk)
         finally:
             tun.close()
+        return {"ok": True}
+
+    # A machine reaching another one (ssh between machines): the hub opens a
+    # tunnel to the target as for `1cmd ssh`, and the asking machine holds the
+    # other end with the same two half-streams.  Only for links the owner made.
+    peers: dict[str, tuple[str, str, Any]] = {}          # id -> (asking machine, tunnel id, tunnel)
+
+    @app.post("/api/tunnel/peer/open")
+    async def peer_open(request: Request, authorization: str = Header(default="")) -> dict[str, Any]:
+        src = _machine(authorization)
+        if tunnels is None:
+            raise HTTPException(404, "tunnels are not enabled on this hub")
+        data = await _json(request)
+        name, port = str(data.get("machine", "")), data.get("port", 22)
+        if not isinstance(port, int) or not 0 < port < 65536:
+            raise HTTPException(400, "bad port")
+        now = registry._clock()
+        dst = next((m for m in registry.list() if m.name == name), None)
+        me = next((m for m in registry.list() if m.id == src), None)
+        if me is None or not me.approved:
+            raise HTTPException(403, "this machine is not approved")
+        if dst is None or not registry.peer_linked(src, dst.id):
+            raise HTTPException(403, f"{me.name} is not linked to {name!r}; on the hub: 1cmd link {me.name} {name}")
+        if not dst.exec_ok:
+            raise HTTPException(403, f"{name}: access is turned off")
+        if not dst.online(now):
+            raise HTTPException(409, f"{name} is offline")
+        tid, tun = tunnels.create(dst.id, port)
+        if not await tunnels.wait_attached(tun):
+            tunnels.drop(tid)
+            raise HTTPException(504, f"{name} did not open the tunnel in time")
+        pid = secrets.token_urlsafe(12)
+        peers[pid] = (src, tid, tun)
+
+        async def unclaimed() -> None:            # the asking machine never attached
+            await asyncio.sleep(30)
+            if pid in peers and not tun.down_attached_peer:
+                peers.pop(pid, None)
+                tunnels.drop(tid)
+        tun.down_attached_peer = False
+        asyncio.get_running_loop().create_task(unclaimed())
+        return {"id": pid}
+
+    def _peer(pid: str, authorization: str):
+        src = _machine(authorization)
+        entry = peers.get(pid)
+        if entry is None or entry[0] != src or entry[2].closed.is_set():
+            raise HTTPException(404, "no such tunnel")
+        return entry
+
+    @app.get("/api/tunnel/peer/{pid}/down")
+    async def peer_down(pid: str, authorization: str = Header(default="")):
+        _src, tid, tun = _peer(pid, authorization)
+        tun.down_attached_peer = True
+
+        async def gen():
+            try:
+                while True:
+                    chunk = await tun.to_hub.get()
+                    if chunk is None:
+                        return
+                    yield chunk
+            finally:
+                peers.pop(pid, None)
+                tunnels.drop(tid)
+        return StreamingResponse(gen(), media_type="application/octet-stream")
+
+    @app.post("/api/tunnel/peer/{pid}/up")
+    async def peer_up(request: Request, pid: str, authorization: str = Header(default="")):
+        _src, tid, tun = _peer(pid, authorization)
+        try:
+            async for chunk in request.stream():
+                if chunk:
+                    await tun.to_machine.put(chunk)
+            await tun.to_machine.put(None)     # the asking side is done sending; the answer keeps coming
+        except BaseException:
+            peers.pop(pid, None)
+            tunnels.drop(tid)
+            raise
         return {"ok": True}
 
     @app.post("/api/heartbeat")

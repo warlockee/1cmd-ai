@@ -9,6 +9,16 @@
   1cmd run --on <machine> [--gpu 0,1] -- <command>
                                   run the command on that machine; --gpu sets
                                   CUDA_VISIBLE_DEVICES to the GPUs you name
+  1cmd exec <machine> [-t secs] -- <command>
+                                  run it through the machine's agent instead of
+                                  ssh: works even when ssh to it does not (as
+                                  the agent's user, up to 600 s, output at the end)
+  1cmd link <from> [user@]<to>    let machine <from> ssh to machine <to>: a key
+                                  of its own, installed on <to>, and `ssh <to>`
+                                  on <from>, direct when it can reach <to>,
+                                  otherwise relayed by the hub
+  1cmd unlink <from> <to>         take that back
+  1cmd links                      list them
   1cmd mcp                        the same as MCP tools on stdio, for any agent
 
 Usage is as of each machine's last check-in (every 30 s). Nothing is scheduled
@@ -105,6 +115,43 @@ def ssh_dest(m: dict) -> str:
     return f"{m['user']}@m-{m['name']}" if m["user"] else f"m-{m['name']}"
 
 
+def agent_exec(name: str, command: str, timeout: int = 120) -> dict:
+    """Run *command* on a machine through its agent (no ssh).  exit is None on failure."""
+    import json
+    try:
+        sock = socket.create_connection((PROXY_HOST, PROXY_PORT), timeout=20)
+    except OSError as e:
+        return {"exit": None, "output": "", "error": f"cannot reach the hub at {PROXY_HOST}:{PROXY_PORT}: {e}"}
+    try:
+        sock.sendall(f"!run {name} {int(timeout)}\n".encode() + command.encode())
+        sock.shutdown(socket.SHUT_WR)
+        sock.settimeout(timeout + 60)
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except OSError as e:
+        return {"exit": None, "output": "", "error": str(e)}
+    finally:
+        sock.close()
+    try:
+        return json.loads(data.decode("utf-8", "replace"))
+    except ValueError:
+        return {"exit": None, "output": "", "error": "this hub is too old for 1cmd exec (restart it after upgrading)"}
+
+
+# ssh's own failures (the remote command never ran), as opposed to a command exiting 255.
+SSH_FAILED = ("Permission denied", "Connection closed by", "Connection refused", "kex_exchange_identification",
+              "Host key verification failed", "Could not resolve", "onecmd: ", "ssh: ", "Connection timed out",
+              "UNPROTECTED PRIVATE KEY", "Too many authentication failures")
+
+
+def ssh_failed(code: int, stderr: str) -> bool:
+    return code == 255 and any(s in stderr for s in SSH_FAILED)
+
+
 def _pool_cmd(argv: list[str]) -> int:
     import argparse
     import json
@@ -145,8 +192,64 @@ def _pool_cmd(argv: list[str]) -> int:
         sys.stderr.write(f"1cmd: {m}\n")
         return 3
     text = command[0] if len(command) == 1 else shlex.join(command)
-    os.execvp("ssh", ["ssh", ssh_dest(m), remote_command(text, idx)])
-    return 0
+    import subprocess
+    import threading
+    proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", ssh_dest(m), remote_command(text, idx)],
+                            stderr=subprocess.PIPE)
+    tail = []
+
+    def relay():                                   # pass stderr through, keep its tail
+        for line in iter(proc.stderr.readline, b""):
+            sys.stderr.buffer.write(line)
+            sys.stderr.flush()
+            tail.append(line.decode("utf-8", "replace"))
+            del tail[:-40]
+    t = threading.Thread(target=relay, daemon=True)
+    t.start()
+    code = proc.wait()
+    t.join(2)
+    if not ssh_failed(code, "".join(tail)):
+        return code
+    sys.stderr.write(f"1cmd: ssh to {m['name']} failed; running it through the agent instead "
+                     f"(1cmd exec). Output comes at the end; limit 600 s.\n")
+    r = agent_exec(m["name"], remote_command(text, idx), 600)
+    sys.stdout.write(r.get("output") or "")
+    if r.get("exit") is None:
+        sys.stderr.write(f"1cmd: {r.get('error') or 'no result'}\n")
+        return 1
+    return int(r["exit"])
+
+
+def _exec_cmd(argv: list[str]) -> int:
+    usage = "usage: 1cmd exec <machine> [-t seconds] -- <command>\n"
+    import shlex
+    command: list[str] = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, command = argv[:i], argv[i + 1:]
+    timeout, args = 120, []
+    it = iter(argv)
+    for a in it:
+        if a == "-t":
+            try:
+                timeout = max(1, min(600, int(next(it))))
+            except (StopIteration, ValueError):
+                sys.stderr.write(usage)
+                return 2
+        else:
+            args.append(a)
+    if len(args) == 2 and not command:            # 1cmd exec <machine> '<command>'
+        args, command = args[:1], args[1:]
+    if len(args) != 1 or not command:
+        sys.stderr.write(usage)
+        return 2
+    text = command[0] if len(command) == 1 else shlex.join(command)
+    r = agent_exec(args[0][2:] if args[0].startswith("m-") else args[0], text, timeout)
+    sys.stdout.write(r.get("output") or "")
+    if r.get("exit") is None:
+        sys.stderr.write(f"1cmd: {r.get('error') or 'no result'}\n")
+        return 1
+    return int(r["exit"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -168,6 +271,11 @@ def main(argv: list[str] | None = None) -> int:
         os.execvp("ssh", ["ssh", dest, *rest])
     if argv and argv[0] in ("ls", "run"):
         return _pool_cmd(argv)
+    if argv and argv[0] == "exec":
+        return _exec_cmd(argv[1:])
+    if argv and argv[0] in ("link", "unlink", "links"):
+        from onecmd.hub import peerlink
+        return peerlink.main(argv)
     if argv and argv[0] == "mcp":
         from onecmd.hub import mcp
         return mcp.serve()

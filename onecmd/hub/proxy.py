@@ -3,10 +3,16 @@
 Binds 127.0.0.1 only: a connection here is already on the hub host, which is
 the trusted control plane. The first line names the machine (and optional
 port); the rest is raw bytes bridged to that machine through a tunnel.
+
+A first line `!run <machine> <timeout>` instead runs a shell command on the
+machine through its agent (the command is the rest of the stream, up to the
+client's half-close) and answers with one JSON line: exit, output, seconds,
+error. That path needs no ssh at all, so it still works when ssh does not.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 from onecmd.hub.tunnel import CHUNK, Tunnels
@@ -14,8 +20,45 @@ from onecmd.hub.tunnel import CHUNK, Tunnels
 log = logging.getLogger(__name__)
 
 
+async def _exec(reader, writer, registry, broker, name: str, timeout: int) -> None:
+    from onecmd.hub import jobs
+    async def until_eof() -> bytes:
+        data = b""
+        while len(data) <= jobs.MAX_CMD * 4:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            data += chunk
+        return data
+    try:
+        cmd = (await asyncio.wait_for(until_eof(), 10)).decode("utf-8", "replace")
+    except asyncio.TimeoutError:
+        cmd = ""
+    machine = next((m for m in registry.list() if m.name == name), None)
+    out = {"exit": None, "output": "", "seconds": 0.0, "error": ""}
+    if broker is None:
+        out["error"] = "remote commands are not enabled on this hub"
+    elif not cmd.strip() or len(cmd) > jobs.MAX_CMD:
+        out["error"] = f"the command must be 1 to {jobs.MAX_CMD} characters"
+    elif machine is None:
+        out["error"] = f"no machine named {name!r}"
+    elif not machine.exec_ok:
+        out["error"] = f"{name}: commands are turned off (.exec {name} on)"
+    elif not machine.online(registry._clock()):
+        out["error"] = f"{name} is offline"
+    else:
+        fut = broker.submit(machine.id, cmd, timeout)
+        try:
+            r = await asyncio.wait_for(asyncio.wrap_future(fut), timeout + 30)
+            out = {"exit": r.exit, "output": r.output, "seconds": r.seconds, "error": r.error}
+        except asyncio.TimeoutError:
+            out["error"] = f"no answer from {name} within {timeout + 30} s"
+    writer.write((json.dumps(out) + "\n").encode())
+    await writer.drain()
+
+
 async def _bridge(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                  registry, tunnels: Tunnels) -> None:
+                  registry, tunnels: Tunnels, broker=None) -> None:
     async def say(msg: str) -> None:
         try:
             writer.write(b"\x00onecmd: " + msg.encode() + b"\n")
@@ -30,6 +73,11 @@ async def _bridge(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
         return
     parts = line.decode("utf-8", "replace").split()
     if not parts:
+        writer.close()
+        return
+    if parts[0] == "!run" and len(parts) == 3 and parts[2].isdigit():
+        from onecmd.hub import jobs
+        await _exec(reader, writer, registry, broker, parts[1], max(1, min(int(parts[2]), jobs.MAX_TIMEOUT)))
         writer.close()
         return
     name, port = parts[0], (int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 22)
@@ -84,10 +132,10 @@ async def _run_tunnel(mid: str, port: int, reader, writer, tunnels: Tunnels) -> 
         tunnels.drop(tid)
 
 
-async def start_proxy_server(host: str, port: int, registry, tunnels: Tunnels):
+async def start_proxy_server(host: str, port: int, registry, tunnels: Tunnels, broker=None):
     async def handle(reader, writer):
         try:
-            await _bridge(reader, writer, registry, tunnels)
+            await _bridge(reader, writer, registry, tunnels, broker)
         except Exception as exc:
             log.debug("proxy connection ended: %s", exc)
     server = await asyncio.start_server(handle, host, port)

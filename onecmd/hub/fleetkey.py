@@ -64,11 +64,49 @@ def ensure_ssh_config(home: Path | None = None, cli: str | None = None) -> None:
 
 
 def install_command(pubkey: str) -> str:
-    """Idempotent shell command that authorizes *pubkey* for the agent's user."""
+    """Idempotent shell command that authorizes *pubkey* for the agent's user.
+
+    The home directory comes from the user database, not $HOME: an agent
+    running as a system service may have no HOME, and then ~ stays a literal
+    "~" (a directory of that name used to be created instead of ~/.ssh).
+    """
     q = shlex.quote(pubkey)
-    return ("umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && "
-            f"(grep -qF {shlex.quote(KEY_COMMENT)} ~/.ssh/authorized_keys || "
-            f"echo {q} >> ~/.ssh/authorized_keys) && echo ok")
+    return ('umask 077; h=${HOME:-$(eval echo ~"$(id -un)")}; f="$h/.ssh/authorized_keys"; '
+            'mkdir -p "$h/.ssh" && touch "$f" && '
+            f'(grep -qF {shlex.quote(KEY_COMMENT)} "$f" || echo {q} >> "$f") && echo "ok $f"')
+
+
+# Why `ssh` to a machine fails, found through its agent (needs no ssh).
+DIAGNOSE = r"""
+command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ] || { echo "NO_SSHD"; exit 0; }
+if command -v ss >/dev/null 2>&1; then ss -ltn 2>/dev/null | grep -q '[:.]22 ' || echo "NOT_LISTENING_22"
+elif command -v netstat >/dev/null 2>&1; then netstat -an 2>/dev/null | grep -i listen | grep -q '[:.]22 ' || echo "NOT_LISTENING_22"; fi
+if [ "$(id -u)" = 0 ]; then
+  t=$( (sshd -T || /usr/sbin/sshd -T) 2>/dev/null)
+  echo "$t" | grep -qi '^permitrootlogin no' && echo "ROOT_LOGIN_OFF"
+  echo "$t" | grep -qi '^pubkeyauthentication no' && echo "PUBKEY_OFF"
+  echo "$t" | grep -i '^allowusers ' | grep -qvw "$(id -un)" && echo "NOT_IN_ALLOWUSERS"
+fi
+h=${HOME:-$(eval echo ~"$(id -un)")}
+grep -qF 1cmd-hub-to-fleet "$h/.ssh/authorized_keys" 2>/dev/null || echo "KEY_MISSING"
+[ -n "$(find "$h" "$h/.ssh" -maxdepth 0 -perm -g+w 2>/dev/null)" ] && echo "HOME_GROUP_WRITABLE"
+echo DONE
+"""
+
+REASONS = {
+    "NO_SSHD": "no ssh server is installed there (Ubuntu/Debian/WSL: sudo apt install -y openssh-server)",
+    "NOT_LISTENING_22": "its ssh server is not listening on port 22 (start it: sudo systemctl enable --now ssh)",
+    "ROOT_LOGIN_OFF": "its ssh server forbids root logins (PermitRootLogin no); run the agent as another user",
+    "PUBKEY_OFF": "its ssh server has key logins turned off (PubkeyAuthentication no)",
+    "NOT_IN_ALLOWUSERS": "its ssh server only lets other users in (AllowUsers)",
+    "KEY_MISSING": "the hub's key is not in authorized_keys",
+    "HOME_GROUP_WRITABLE": "its home or ~/.ssh is group-writable, so sshd ignores the key (chmod g-w)",
+}
+
+
+def diagnosis(output: str) -> str:
+    found = [REASONS[w] for w in output.split() if w in REASONS]
+    return "; ".join(found) if found else "no obvious cause (sshd is installed, listening and allows key logins)"
 
 
 SESSION_GUIDE = """# The compute pool
@@ -96,6 +134,29 @@ Work on one machine directly:
 Start anything long detached (tmux or nohup) and check back on it. The same
 pool is available as MCP tools (pool_list, pool_run) via `1cmd mcp`.
 
+## When ssh to a machine does not work
+
+`1cmd exec` runs a command through the machine's own agent, with no ssh at all:
+
+    1cmd exec <machine> -- 'id; ls ~/.ssh'       # up to 600 s with -t; output at the end
+
+It runs as the agent's user (`1cmd ls` shows it; some machines run it as root),
+so you can repair access yourself: install or start sshd, fix authorized_keys,
+create a user. `1cmd run` falls back to it on its own when ssh fails. Do not ask
+the owner to paste commands on a machine or to send passwords: the owner joined
+it, which already gives you this channel. Ask only when a step needs a password
+(sudo) that the agent's user does not have.
+
+## Machine to machine
+
+    1cmd link <from> <to>       # then, on <from>: ssh <to>, scp, rsync
+    1cmd links                  # what is linked; 1cmd unlink <from> <to>
+
+It makes a key on <from>, installs it on <to>, and writes `Host <to>` into
+<from>'s ~/.ssh/config: direct if <from> can reach <to>'s address (same LAN,
+VPN), otherwise relayed by the hub (works across NAT, slower for big files).
+Use it instead of copying keys by hand.
+
 Some machines belong to other organisations (for example a company lab).
 Read before you change anything there, prefer non-destructive commands, and
 ask before deleting data, killing other people's processes, or restarting
@@ -118,11 +179,19 @@ def ensure_mcp(claude_bin: str, cli: str | None = None) -> None:
 
 
 def write_session_guide(folder: str) -> None:
-    # CLAUDE.md for Claude Code, AGENTS.md for Codex and others; never overwrite yours.
+    """CLAUDE.md for Claude Code, AGENTS.md for Codex and others.
+
+    A file the hub wrote (it starts with the guide's title) is brought up to
+    date; a file of yours is never touched.
+    """
+    title = SESSION_GUIDE.splitlines()[0]
     for name in ("CLAUDE.md", "AGENTS.md"):
         path = Path(folder) / name
-        if not path.exists():
-            try:
-                path.write_text(SESSION_GUIDE)
-            except OSError as exc:
-                log.warning("could not write %s: %s", path, exc)
+        try:
+            if path.exists():
+                text = path.read_text()
+                if not text.startswith(title) or text == SESSION_GUIDE:
+                    continue
+            path.write_text(SESSION_GUIDE)
+        except OSError as exc:
+            log.warning("could not write %s: %s", path, exc)

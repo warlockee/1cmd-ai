@@ -57,6 +57,9 @@ async def _run(cfg: HubConfig, claude: str) -> None:
     taken = {s.name for s in cfg.sessions}
     extra = tuple(s for s in stored_sessions(store) if s.name not in taken)
     sup = Supervisor(cfg.sessions + extra, claude, store)
+    from onecmd.hub.fleetkey import write_session_guide
+    for spec in cfg.sessions + extra:             # keep the pool guide in session folders current
+        write_session_guide(str(spec.dir))
     from onecmd.hub.machines import Registry
     registry = Registry(str(cfg.state_dir / "machines.sqlite"), invite_approval=cfg.invite_approval)
     from onecmd.hub.jobs import Broker
@@ -72,7 +75,7 @@ async def _run(cfg: HubConfig, claude: str) -> None:
             fleetkey.ensure_mcp(claude)
     hub = Hub(store, sup, claude, owner_id=cfg.owner_id, pair_code=cfg.pair_code,
               registry=registry, public_url=cfg.public_url, broker=broker,
-              fleet_pubkey=fleet_pubkey)
+              fleet_pubkey=fleet_pubkey, verify_ssh=broker is not None)
     # Keep messages sent during a hub restart: an approval must not vanish.
     tg = TelegramConnector(token=cfg.token, drop_pending=False)
     hub.bind(tg)

@@ -136,8 +136,9 @@ class Hub:
                  owner_id: int | None = None, relay: LoginRelay | None = None,
                  pair_code: str | None = None, registry: Registry | None = None,
                  public_url: str | None = None, broker: Broker | None = None,
-                 fleet_pubkey: str | None = None) -> None:
+                 fleet_pubkey: str | None = None, verify_ssh: bool = False) -> None:
         self._store = store
+        self._verify_ssh = verify_ssh     # after installing the key, check ssh works and say why not
         self._sup = supervisor
         self._claude = claude_bin
         self._relay = relay or LoginRelay(claude_bin)
@@ -578,6 +579,14 @@ class Hub:
             return False
         from onecmd.hub.fleetkey import install_command
         fut = self._broker.submit(m.id, install_command(self._fleet_pubkey), 30)
+        if self._verify_ssh:
+            try:
+                task = asyncio.get_running_loop().create_task(self._check_ssh(name, m.inventory.get("user") or "", fut))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+                return True
+            except RuntimeError:          # no loop here: just log failures
+                pass
 
         def done(f):
             r = f.result()
@@ -585,6 +594,47 @@ class Hub:
                 log.warning("ssh key install on %s: exit %s %s", name, r.exit, (r.error or r.output)[-200:])
         fut.add_done_callback(done)
         return True
+
+    async def _ssh_works(self, name: str, user: str) -> bool:
+        import sys
+        from pathlib import Path
+        cli = str(Path(sys.executable).parent / "1cmd")
+        dest = f"{user}@m-{name}" if user else f"m-{name}"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=25", "-o", f"ProxyCommand={cli} connect %n",
+                dest, "true", stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            return await asyncio.wait_for(proc.wait(), 60) == 0
+        except (OSError, asyncio.TimeoutError):
+            return False
+
+    async def _check_ssh(self, name: str, user: str, fut) -> None:
+        """After installing the hub's key: does `1cmd ssh` work?  If not, find out why and say so."""
+        from onecmd.hub.fleetkey import DIAGNOSE, diagnosis
+        try:
+            r = await asyncio.wait_for(asyncio.wrap_future(fut), 900)
+        except asyncio.TimeoutError:
+            return
+        if r.exit != 0:
+            log.warning("ssh key install on %s: exit %s %s", name, r.exit, (r.error or r.output)[-200:])
+        for _ in range(2):                 # sshd may still be reading the new key
+            if await self._ssh_works(name, user):
+                return
+            await asyncio.sleep(5)
+        m = next((m for m in self._registry.list() if m.name == name), None)
+        why = "it did not answer"
+        if m is not None and self._broker is not None:
+            try:
+                d = await asyncio.wait_for(asyncio.wrap_future(self._broker.submit(m.id, DIAGNOSE, 30)), 90)
+                why = diagnosis(d.output) if d.exit == 0 else (d.error or d.output or why)[-200:]
+            except asyncio.TimeoutError:
+                pass
+        log.warning("ssh to %s through the hub fails: %s", name, why)
+        await self.tell_owner(f"{name}: ssh through the hub does not work yet: {why}. "
+                              f"Commands still work (.run, the dashboard, 1cmd exec on the hub), "
+                              f"so a session on the hub can fix this itself. "
+                              f"When it is fixed, .exec {name} on checks again.")
 
     async def on_machine_joined(self, machine: Machine) -> None:
         if machine.approved:

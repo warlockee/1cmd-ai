@@ -6,6 +6,9 @@
   agent.py inventory                 print what would be reported
   agent.py metrics                   print current usage as reported
   agent.py exec off|on               refuse / accept commands sent from the hub
+  agent.py connect <machine> [port]  bytes on stdio to a port on another machine,
+                                     relayed by the hub (ssh ProxyCommand); only
+                                     to machines the hub owner linked this one to
 
 The hub owner can run shell commands on this machine as the user the agent
 runs as.  `agent.py exec off` turns that off locally (file ~/.1cmd/no-exec).
@@ -32,7 +35,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.8"
+VERSION = "0.9"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -304,16 +307,36 @@ def _save(state):
     os.replace(tmp, STATE)
 
 
+def _login_env():
+    """The environment a login of this user would have: HOME, USER, LOGNAME, SHELL.
+
+    A system service starts with almost none of these (systemd gives a root
+    service no HOME), and without HOME the shell leaves ~ unexpanded, so
+    `mkdir ~/.ssh` would create a directory literally named "~".
+    """
+    env = dict(os.environ)
+    try:
+        import pwd
+        pw = pwd.getpwuid(os.getuid())
+        env.setdefault("HOME", pw.pw_dir)
+        env.setdefault("USER", pw.pw_name)
+        env.setdefault("LOGNAME", pw.pw_name)
+        env.setdefault("SHELL", pw.pw_shell or "/bin/sh")
+    except (ImportError, KeyError):
+        env.setdefault("HOME", os.path.expanduser("~"))
+    return env
+
+
 def run_command(cmd, timeout):
     """Run *cmd* with the shell.  Returns (exit code, combined output tail, seconds)."""
     if os.path.exists(NO_EXEC):
         return 126, "remote commands are turned off on this machine (agent.py exec on)", 0.0
     start = time.time()
-    env = dict(os.environ)
+    env = _login_env()
     env["PATH"] = env.get("PATH", "") + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     try:
         proc = subprocess.Popen(["/bin/sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, cwd=os.path.expanduser("~"), env=env,
+                                stdin=subprocess.DEVNULL, cwd=env["HOME"], env=env,
                                 start_new_session=True)
     except OSError as e:
         return 127, "cannot start: %s" % e, 0.0
@@ -385,15 +408,20 @@ def _tunnel(st, auth, req):
             down.request("GET", base + "/api/tunnel/%s/down" % tid, headers={"Authorization": "Bearer " + auth})
             resp = down.getresponse()
             if resp.status != 200:
+                shut()
                 return
             while not closed.is_set():
                 chunk = resp.read1(65536)
                 if not chunk:
+                    # The far end finished sending: pass the half-close on and
+                    # keep the other direction open until the port is done.
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        shut()
                     return
                 sock.sendall(chunk)
         except (OSError, http.client.HTTPException):
-            return
-        finally:
             shut()
 
     def to_hub():
@@ -461,6 +489,70 @@ def _job_loop(st, auth):
         except Exception:
             time.sleep(backoff)
             backoff = min(backoff * 2, 60)
+
+
+def cmd_connect(name, port=22):
+    """Bridge stdio to <port> on another machine through the hub (ssh ProxyCommand)."""
+    try:
+        st = _load()
+    except (OSError, ValueError):
+        sys.stderr.write("1cmd: this machine has not joined a hub\n")
+        return 1
+    auth = "%s.%s" % (st["id"], st["secret"])
+    base = urllib.parse.urlsplit(st["hub"]).path.rstrip("/")
+    try:
+        resp = _post(st["hub"] + "/api/tunnel/peer/open", {"machine": name, "port": int(port)},
+                     auth=auth, timeout=40)
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = json.loads(e.read().decode()).get("detail", "")
+        except Exception:
+            pass
+        sys.stderr.write("1cmd: %s\n" % (detail or e.reason))
+        return 1
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        sys.stderr.write("1cmd: cannot reach the hub: %s\n" % e)
+        return 1
+    pid = resp.get("id", "")
+    down, up = _hub_conn(st["hub"], 3600), _hub_conn(st["hub"], 3600)
+    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+
+    def to_stdout():
+        try:
+            down.request("GET", base + "/api/tunnel/peer/%s/down" % pid, headers={"Authorization": "Bearer " + auth})
+            r = down.getresponse()
+            if r.status != 200:
+                return
+            while True:
+                chunk = r.read1(65536)
+                if not chunk:
+                    return
+                stdout.write(chunk)
+                stdout.flush()
+        except (OSError, http.client.HTTPException):
+            return
+        finally:
+            os._exit(0)                       # the far end closed: end the ProxyCommand
+
+    reader = threading.Thread(target=to_stdout, daemon=True)
+    reader.start()
+    try:
+        up.putrequest("POST", base + "/api/tunnel/peer/%s/up" % pid, skip_accept_encoding=True)
+        up.putheader("Authorization", "Bearer " + auth)
+        up.putheader("Transfer-Encoding", "chunked")
+        up.endheaders()
+        while True:
+            data = os.read(stdin.fileno(), 65536)
+            if not data:
+                break
+            up.send(b"%x\r\n%s\r\n" % (len(data), data))
+        up.send(b"0\r\n\r\n")
+        up.getresponse().read()
+    except (OSError, http.client.HTTPException):
+        pass
+    reader.join()               # the rest of the answer; it ends the process when done
+    return 0
 
 
 def cmd_join(hub, token):
@@ -538,6 +630,8 @@ def cmd_run(once=False):
 def main(argv):
     if len(argv) == 4 and argv[1] == "join":
         return cmd_join(argv[2], argv[3])
+    if len(argv) in (3, 4) and argv[1] == "connect":
+        return cmd_connect(argv[2], int(argv[3]) if len(argv) == 4 and argv[3].isdigit() else 22)
     if len(argv) >= 2 and argv[1] == "run":
         return cmd_run(once="--once" in argv[2:])
     if len(argv) == 2 and argv[1] == "inventory":

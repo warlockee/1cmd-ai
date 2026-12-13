@@ -511,6 +511,7 @@ async def test_add_and_remove_session_from_chat(fake):
 
 # -- machines: join link, agent, registry --------------------------------------
 
+import io
 import os
 import socket
 import subprocess
@@ -1403,7 +1404,7 @@ def test_fleetkey_install_command_is_idempotent(tmp_path):
     env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"]}
     for _ in range(2):
         r = subprocess.run(["/bin/sh", "-c", cmd], env=env, capture_output=True, text=True)
-        assert r.returncode == 0 and r.stdout.strip() == "ok"
+        assert r.returncode == 0 and r.stdout.strip() == f"ok {tmp_path}/.ssh/authorized_keys"
     ak = tmp_path / ".ssh" / "authorized_keys"
     assert ak.read_text().count("1cmd-hub-to-fleet") == 1
     assert stat.S_IMODE(ak.stat().st_mode) == 0o600
@@ -1687,7 +1688,16 @@ def test_cli_pool_commands(tmp_path, monkeypatch, capsys):
     data = json.loads(capsys.readouterr().out)
     assert [m["name"] for m in data] == ["big"] and "id" not in data[0]
     calls = []
-    monkeypatch.setattr(cli.os, "execvp", lambda f, argv: calls.append(argv))
+    class FakeSsh:
+        code, err = 0, b""
+
+        def __init__(self, argv, stderr=None):
+            calls.append([a for a in argv if a not in ("-o", "BatchMode=yes")])
+            self.stderr = io.BytesIO(FakeSsh.err)
+
+        def wait(self):
+            return FakeSsh.code
+    monkeypatch.setattr(subprocess, "Popen", FakeSsh)
     assert cli.main(["run", "--on", "big", "--gpu", "2,3", "--", "python", "train.py", "--name", "a b"]) == 0
     assert calls == [["ssh", "u@m-big", "export CUDA_VISIBLE_DEVICES=2,3; python train.py --name 'a b'"]]
     cli.main(["run", "--on", "cpu", "--", "df -h | tail -1"])
@@ -1701,6 +1711,15 @@ def test_cli_pool_commands(tmp_path, monkeypatch, capsys):
     reg.set_exec("small", False)
     assert cli.main(["run", "--on", "small", "--", "ls"]) == 3
     assert "switched off for small" in capsys.readouterr().err and len(calls) == 2
+    # ssh cannot log in: the same command goes through the agent instead, once.
+    sent = []
+    monkeypatch.setattr(cli, "agent_exec", lambda name, cmd, t: sent.append((name, cmd)) or {"exit": 0, "output": "via agent\n"})
+    FakeSsh.code, FakeSsh.err = 255, b"u@m-cpu: Permission denied (publickey).\n"
+    assert cli.main(["run", "--on", "cpu", "--", "uptime"]) == 0
+    assert sent == [("cpu", "uptime")] and "via agent" in capsys.readouterr().out
+    # A command that itself exits 255 is not run a second time.
+    FakeSsh.err = b"my tool failed\n"
+    assert cli.main(["run", "--on", "cpu", "--", "false"]) == 255 and len(sent) == 1
 
 
 def test_mcp_server(tmp_path):
@@ -1923,3 +1942,120 @@ async def test_dashboard_approves_a_waiting_machine(tmp_path):
     bare.post("/dash/login/" + reg.new_dash_token())
     assert bare.get("/dash/data").json()["actions"] is False
     assert bare.post("/dash/join", json={"kind": "once"}, headers=h).status_code == 503
+
+
+def test_agent_commands_get_a_home_even_from_a_service_without_one(monkeypatch):
+    """A root system service has no HOME; ~ in a command must still be the home."""
+    import pwd
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("agent_home_test", AGENT_FILE)
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    monkeypatch.delenv("HOME", raising=False)
+    code, out, _ = agent.run_command("echo ~; echo $HOME", 10)
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    assert code == 0 and out.split() == [home, home]
+
+
+def test_ssh_diagnosis_names_the_cause():
+    from onecmd.hub import fleetkey
+    assert "apt install -y openssh-server" in fleetkey.diagnosis("NO_SSHD\n")
+    both = fleetkey.diagnosis("ROOT_LOGIN_OFF\nKEY_MISSING\nDONE\n")
+    assert "PermitRootLogin" in both and "authorized_keys" in both
+    assert "no obvious cause" in fleetkey.diagnosis("DONE\n")
+    r = subprocess.run(["/bin/sh", "-c", fleetkey.DIAGNOSE], capture_output=True, text=True, timeout=30,
+                       env={"HOME": "/nonexistent-1cmd", "PATH": os.environ["PATH"]})
+    assert r.returncode == 0 and "DONE" in r.stdout and "KEY_MISSING" in r.stdout
+
+
+def test_session_guide_is_kept_current_but_yours_is_left_alone(tmp_path):
+    from onecmd.hub import fleetkey
+    ours, yours = tmp_path / "a", tmp_path / "b"
+    ours.mkdir()
+    yours.mkdir()
+    (ours / "CLAUDE.md").write_text("# The compute pool\n\nan older guide\n")
+    (yours / "CLAUDE.md").write_text("# My project\n")
+    fleetkey.write_session_guide(str(ours))
+    fleetkey.write_session_guide(str(yours))
+    assert (ours / "CLAUDE.md").read_text() == fleetkey.SESSION_GUIDE and "1cmd exec" in fleetkey.SESSION_GUIDE
+    assert (yours / "CLAUDE.md").read_text() == "# My project\n"
+    assert (yours / "AGENTS.md").read_text() == fleetkey.SESSION_GUIDE
+
+
+async def test_exec_without_ssh_and_machine_to_machine_relay(live_hub, tmp_path, monkeypatch):
+    """1cmd exec goes through the agent; a linked machine reaches a port on another one."""
+    import asyncio
+    from onecmd.hub import cli
+    hub, conn, reg, url = live_hub
+    monkeypatch.setattr(cli, "PROXY_PORT", conn.proxy_port)
+
+    async def echo(reader, writer):          # stands in for sshd on machine b
+        try:
+            while data := await reader.read(4096):
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+    svc = await asyncio.start_server(echo, "127.0.0.1", 0)
+    svc_port = svc.sockets[0].getsockname()[1]
+    procs, envs = [], {}
+    try:
+        for n in ("a", "b"):
+            await hub.on_message(conn, "1", "1", ".join")
+            line = conn.sent[-1][1].split("<code>")[1].split("</code>")[0]
+            p, env = await asyncio.to_thread(_join_machine, url, line, tmp_path / n, hostname=n)
+            procs.append(p)
+            envs[n] = env
+        ma, mb = reg.list()
+        assert await asyncio.to_thread(_wait, lambda: all(hub._broker.listening(m.id) for m in (ma, mb)), 15)
+
+        r = await asyncio.to_thread(cli.agent_exec, ma.name, "echo hi from $HOME; exit 3", 20)
+        assert r["exit"] == 3 and r["output"].strip() == f"hi from {tmp_path / 'a'}"
+        r = await asyncio.to_thread(cli.agent_exec, "nope", "true", 5)
+        assert r["exit"] is None and "no machine named" in r["error"]
+
+        def connect(payload):
+            p = subprocess.run([sys.executable, str(tmp_path / "a" / ".1cmd" / "agent.py"), "connect",
+                                mb.name, str(svc_port)], input=payload, env=envs["a"],
+                               capture_output=True, timeout=60)
+            return p.stdout, p.stderr.decode()
+        out, err = await asyncio.to_thread(connect, b"")
+        assert "not linked" in err and f"1cmd link {ma.name} {mb.name}" in err
+        reg.add_peer_link(ma.id, mb.id)
+        assert reg.peer_links() == [(ma.name, mb.name)]
+        assert not reg.peer_linked(mb.id, ma.id)                 # one direction only
+        payload = bytes(range(256)) * 200
+        out, err = await asyncio.to_thread(connect, payload)
+        assert out == payload, err
+    finally:
+        for p in procs:
+            p.terminate()
+            p.wait(10)
+        svc.close()
+
+
+def test_link_sets_up_keys_on_both_ends(tmp_path, capsys):
+    """1cmd link, with each machine's commands run locally in its own home."""
+    from onecmd.hub import peerlink
+    reg = Registry(str(tmp_path / "m.sqlite"))
+    homes = {"a": tmp_path / "a", "b": tmp_path / "b"}
+    for h in homes.values():
+        h.mkdir()
+
+    def run(name, cmd, timeout):
+        p = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=timeout,
+                           env={"HOME": str(homes[name]), "PATH": os.environ["PATH"]})
+        return {"exit": p.returncode, "output": p.stdout + p.stderr}
+    src = {"name": "a", "id": "ida", "user": "u", "login": "u"}
+    dst = {"name": "b", "id": "idb", "user": "u", "login": "u"}
+    # No agent with `connect` in a's home and nothing listening for ssh: it says why, after doing its part.
+    assert peerlink.link(src, dst, reg, run) == 1
+    pub = (homes["a"] / ".ssh" / "id_1cmd_peer.pub").read_text().strip()
+    assert pub.startswith("ssh-ed25519 ") and pub.endswith("1cmd-peer-a")
+    ak = homes["b"] / ".ssh" / "authorized_keys"
+    assert ak.read_text().splitlines() == [pub]
+    assert "older than 0.9" in capsys.readouterr().err
+    assert reg._links() == {("ida", "idb")}
+    assert peerlink.link(src, dst, reg, run) == 1 and ak.read_text().splitlines() == [pub]   # idempotent
+    assert peerlink.unlink(src, dst, reg, run) == 0
+    assert ak.read_text().strip() == "" and reg._links() == set()

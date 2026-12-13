@@ -295,6 +295,36 @@ class Registry:
             self._conn.execute("DELETE FROM settings WHERE key = 'invite'")
             self._conn.commit()
 
+    # -- peer links: machine A may reach a port on machine B through the hub --
+
+    def _links(self) -> set[tuple[str, str]]:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM settings WHERE key = 'peer_links'").fetchone()
+        try:
+            return {(a, b) for a, b in json.loads(row[0])} if row and row[0] else set()
+        except (ValueError, TypeError):
+            return set()
+
+    def _save_links(self, links: set[tuple[str, str]]) -> None:
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO settings VALUES('peer_links', ?)",
+                               (json.dumps(sorted(links)),))
+            self._conn.commit()
+
+    def add_peer_link(self, src_id: str, dst_id: str) -> None:
+        self._save_links(self._links() | {(src_id, dst_id)})
+
+    def remove_peer_link(self, src_id: str, dst_id: str) -> None:
+        self._save_links(self._links() - {(src_id, dst_id)})
+
+    def peer_linked(self, src_id: str, dst_id: str) -> bool:
+        return (src_id, dst_id) in self._links()
+
+    def peer_links(self) -> list[tuple[str, str]]:
+        """(from, to) machine names, for machines that still exist."""
+        names = {m.id: m.name for m in self.list()}
+        return sorted((names[a], names[b]) for a, b in self._links() if a in names and b in names)
+
     def link_valid(self, token: str) -> bool:
         token = normalize_code(token)
         key = self.invite_key()
