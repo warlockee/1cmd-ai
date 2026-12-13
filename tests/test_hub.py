@@ -2173,21 +2173,11 @@ def test_join_offers_root_once_and_can_be_told_not_to():
     assert r.returncode == 0, r.stderr
 
 
-async def test_running_sessions_hear_that_the_guide_changed(tmp_path, monkeypatch):
-    from onecmd.hub import fleetkey, rc
+def test_guide_update_is_reported_once(tmp_path):
+    from onecmd.hub import fleetkey
     folder = tmp_path / "ops"
     folder.mkdir()
-    assert fleetkey.write_session_guide(str(folder)) is False            # new file: nobody to tell
+    assert fleetkey.write_session_guide(str(folder)) is False            # a new file is not an update
     (folder / "CLAUDE.md").write_text(fleetkey.SESSION_GUIDE + "old\n")
     assert fleetkey.write_session_guide(str(folder)) is True
     assert fleetkey.write_session_guide(str(folder)) is False
-    sup = rc.Supervisor((SessionSpec("ops", str(folder)),), "claude", Store(str(tmp_path / "s.sqlite")))
-    typed, screen = [], ["> "]
-    monkeypatch.setattr(rc.tmuxctl, "state", lambda n: object())
-    monkeypatch.setattr(rc.tmuxctl, "capture", lambda n: screen[0])
-    monkeypatch.setattr(rc.tmuxctl, "send_text", lambda n, t: typed.append(t) or True)
-    monkeypatch.setattr(rc.tmuxctl, "send_enter", lambda n: True)
-    assert sup.tell("ops", "guide changed") and typed == ["guide changed"]
-    screen[0] = "Do you trust this folder? [y/n]"                        # never type into a question
-    assert not sup.tell("ops", "again") and typed == ["guide changed"]
-    assert not sup.tell("nope", "x")

@@ -59,11 +59,10 @@ async def _run(cfg: HubConfig, claude: str) -> None:
     sup = Supervisor(cfg.sessions + extra, claude, store)
     from onecmd.hub.fleetkey import write_session_guide
     for spec in cfg.sessions + extra:             # keep the pool guide in session folders current
-        # A running session read the old guide when it started; say that it changed.
-        if write_session_guide(str(spec.dir)) and sup.tell(
-                spec.name, "[1cmd hub] The pool guide in this folder (CLAUDE.md) changed with a hub update. "
-                "Read it again before your next step that involves a machine; no reply needed."):
-            log.info("told session %s that the pool guide changed", spec.name)
+        # (a conversation already open keeps the guide it started with; the CLI
+        # itself names the alternatives where they are needed, see cli.py)
+        if write_session_guide(str(spec.dir)):
+            log.info("pool guide updated in %s", spec.dir)
     from onecmd.hub.machines import Registry
     registry = Registry(str(cfg.state_dir / "machines.sqlite"), invite_approval=cfg.invite_approval)
     from onecmd.hub.jobs import Broker

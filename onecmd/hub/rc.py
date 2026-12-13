@@ -147,15 +147,6 @@ class Supervisor:
 
     # -- public -------------------------------------------------------------
 
-    def tell(self, name: str, text: str) -> bool:
-        """Type a note into a running session, unless it is stopped or waiting at a y/n prompt."""
-        if self.spec(name) is None or tmuxctl.state(tmux_name(name)) is None:
-            return False
-        if _YESNO_RE.search(last_line(tmuxctl.capture(tmux_name(name)))):
-            return False
-        self._answer(name, text)
-        return True
-
     def add(self, spec: SessionSpec) -> bool:
         """Add a session; it is started on the next tick.  False if the name is taken."""
         with self._lock:
