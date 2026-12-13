@@ -1330,17 +1330,20 @@ async def test_ssh_tunnel_end_to_end(live_hub, tmp_path):
         svc.close()
 
 
-def test_cli_ssh_fills_in_the_agent_user(tmp_path, monkeypatch):
+def test_cli_ssh_fills_in_the_agent_user(tmp_path, monkeypatch, capsys):
     from onecmd.hub import cli
     home = tmp_path / "h"
     (home / ".1cmd").mkdir(parents=True)
     reg = Registry(str(home / ".1cmd" / "machines.sqlite"))
     reg.join(reg.new_token(), dict(INV, user="shanhai"))
     monkeypatch.setenv("HOME", str(home))
-    calls = []
-    monkeypatch.setattr(cli.os, "execvp", lambda f, a: calls.append(a))
-    cli.main(["ssh", "a100x2", "uptime"])
-    cli.main(["ssh", "root@m-a100x2"])
+    calls, codes = [], [0, 255]
+    monkeypatch.setattr(cli.subprocess, "call", lambda a: calls.append(a) or codes.pop(0))
+    assert cli.main(["ssh", "a100x2", "uptime"]) == 0
+    assert "1cmd exec" not in capsys.readouterr().err
+    assert cli.main(["ssh", "root@m-a100x2"]) == 255
+    # When ssh itself fails, the way that needs no ssh is named right there.
+    assert "1cmd exec a100x2 -- " in capsys.readouterr().err
     assert calls == [["ssh", "shanhai@m-a100x2", "uptime"], ["ssh", "root@m-a100x2"]]
     assert cli.main(["ssh", "nope"]) == 1
 
@@ -2034,28 +2037,157 @@ async def test_exec_without_ssh_and_machine_to_machine_relay(live_hub, tmp_path,
         svc.close()
 
 
-def test_link_sets_up_keys_on_both_ends(tmp_path, capsys):
-    """1cmd link, with each machine's commands run locally in its own home."""
+def _load_agent(name="agent_under_test"):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, AGENT_FILE)
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    return agent
+
+
+def test_link_sets_up_keys_on_both_ends(tmp_path):
+    """1cmd link, with each machine's commands run locally in its own home and a stand-in ssh."""
+    import shutil
     from onecmd.hub import peerlink
     reg = Registry(str(tmp_path / "m.sqlite"))
     homes = {"a": tmp_path / "a", "b": tmp_path / "b"}
     for h in homes.values():
         h.mkdir()
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "ssh").write_text('#!/bin/sh\necho "$@" >> "$HOME/ssh.log"\n[ -f "$HOME/ssh-ok" ] || { echo "no route to b" >&2; exit 255; }\n')
+    (fake / "ssh-keyscan").write_text("#!/bin/sh\nexit 1\n")
+    for f in fake.iterdir():
+        f.chmod(0o755)
 
     def run(name, cmd, timeout):
         p = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=timeout,
-                           env={"HOME": str(homes[name]), "PATH": os.environ["PATH"]})
+                           env={"HOME": str(homes[name]), "PATH": f"{fake}:{os.environ['PATH']}"})
         return {"exit": p.returncode, "output": p.stdout + p.stderr}
-    src = {"name": "a", "id": "ida", "user": "u", "login": "u"}
-    dst = {"name": "b", "id": "idb", "user": "u", "login": "u"}
-    # No agent with `connect` in a's home and nothing listening for ssh: it says why, after doing its part.
-    assert peerlink.link(src, dst, reg, run) == 1
+    src = {"name": "a", "id": "ida", "user": "u", "login": "u", "root": "", "origin": "198.51.100.7"}
+    dst = {"name": "b", "id": "idb", "user": "u", "login": "u", "root": "", "origin": "8.8.4.4"}
+    # No current agent in a's home yet: it says why, after doing its part.
+    ok, msg = peerlink.link(src, dst, reg, run)
+    assert not ok and "older than 0.10" in msg
     pub = (homes["a"] / ".ssh" / "id_1cmd_peer.pub").read_text().strip()
     assert pub.startswith("ssh-ed25519 ") and pub.endswith("1cmd-peer-a")
     ak = homes["b"] / ".ssh" / "authorized_keys"
     assert ak.read_text().splitlines() == [pub]
-    assert "older than 0.9" in capsys.readouterr().err
     assert reg._links() == {("ida", "idb")}
-    assert peerlink.link(src, dst, reg, run) == 1 and ak.read_text().splitlines() == [pub]   # idempotent
-    assert peerlink.unlink(src, dst, reg, run) == 0
-    assert ak.read_text().strip() == "" and reg._links() == set()
+
+    (homes["a"] / ".1cmd").mkdir()
+    shutil.copy(AGENT_FILE, homes["a"] / ".1cmd" / "agent.py")
+    (homes["a"] / ".ssh" / "config").write_text("Host *\n    ServerAliveInterval 30\n")
+    ok, msg = peerlink.link(src, dst, reg, run)                    # ssh still fails: said, with ssh's words
+    assert not ok and "no route to b" in msg and ak.read_text().splitlines() == [pub]   # idempotent
+    (homes["a"] / "ssh-ok").write_text("")
+    ok, msg = peerlink.link(src, dst, reg, run)
+    assert ok and "`ssh b` logs in to b as u" in msg and "through the hub" in msg
+    cfg = (homes["a"] / ".ssh" / "config").read_text()
+    assert cfg.count("# 1cmd link: b (begin)") == 1 and cfg.index("Host b m-b") < cfg.index("Host *")
+    proxy = next(l for l in cfg.splitlines() if "ProxyCommand" in l)
+    # Every connection finds its own way: b's addresses to try first (the public one the hub
+    # sees it at included), the hub otherwise.
+    assert " connect b 22" in proxy and "--try" in proxy and proxy.rstrip().endswith("8.8.4.4")
+    pinned = [l for l in (homes["a"] / ".ssh" / "known_hosts_1cmd").read_text().splitlines() if l]
+    if pinned:                                  # this host has ssh host keys to read: they are pinned
+        assert all(l.startswith("1cmd-b ssh-") or l.startswith("1cmd-b ecdsa-") for l in pinned)
+        assert "StrictHostKeyChecking yes" in cfg
+    assert (homes["a"] / "ssh.log").read_text().splitlines()[-1].endswith("b true")
+
+    ok, msg = peerlink.unlink(src, dst, reg, run)
+    assert ok and ak.read_text().strip() == "" and reg._links() == set()
+    assert (homes["a"] / ".ssh" / "config").read_text() == "Host *\n    ServerAliveInterval 30\n"
+
+
+def test_link_checks_who_and_what_before_touching_anything(tmp_path):
+    from onecmd.hub import peerlink
+    reg = Registry(str(tmp_path / "m.sqlite"))
+    reg.join(reg.new_token(), dict(hostname="a", user="erik"))
+    reg.join(reg.new_token(), dict(hostname="b", user="erik", machine_uid="uid-b"))
+    reg.join(reg.new_token(), dict(hostname="c", user="erik", root="sudo", machine_uid="uid-c"))
+    ran = []
+    run = lambda name, cmd, t: ran.append((name, cmd)) or {"exit": 1, "output": "", "error": "stop here"}
+    assert peerlink.do(reg, "link", "a", "nope", run) == (False, "no machine named 'nope'")
+    assert peerlink.do(reg, "link", "a", "m-a", run)[1] == "from and to are the same machine"
+    ok, msg = peerlink.do(reg, "link", "a", "dev@b", run)          # another account needs root there
+    assert not ok and "agent.py root on" in msg and ran == []
+    ok, msg = peerlink.do(reg, "link", "a", "dev@c", run)          # c has sudo: it goes ahead
+    assert not ok and "stop here" in msg and ran and ran[0][0] == "a"
+    from onecmd.hub import pool
+    table = pool.table(pool.snapshot(reg))
+    assert "USER" in table.splitlines()[0] and "erik+sudo" in table
+
+
+def test_a_connection_goes_direct_only_to_the_machine_itself(tmp_path, monkeypatch):
+    """`agent.py connect --try`: an address counts only when it answers with the pinned host key."""
+    agent = _load_agent("agent_route_test")
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "known_hosts_1cmd").write_text("1cmd-b ssh-ed25519 AAAAright\n1cmd-other ssh-ed25519 AAAAother\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(agent, "ROUTES", str(tmp_path / "routes.json"))
+    monkeypatch.setattr(agent.shutil, "which", lambda name: "/usr/bin/" + name)
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = srv.getsockname()[1]
+    answers = {"127.0.0.1": "127.0.0.1 ssh-ed25519 AAAAother\n"}
+    scans = []
+    monkeypatch.setattr(agent, "_run", lambda cmd, timeout=10: scans.append(cmd[-1]) or answers.get(cmd[-1], ""))
+    try:
+        # Something else lives at that address here (another network): not used, and remembered briefly.
+        assert agent._direct_route("b", port, ["127.0.0.1"]) is None
+        assert agent._direct_route("b", port, ["127.0.0.1"]) is None and len(scans) == 1
+        os.remove(tmp_path / "routes.json")
+        answers["127.0.0.1"] = "# comment\n127.0.0.1 ssh-rsa AAAAzzz\n127.0.0.1 ssh-ed25519 AAAAright\n"
+        assert agent._direct_route("b", port, ["192.0.2.1", "127.0.0.1"]) == "127.0.0.1"
+        assert agent._direct_route("b", port, ["127.0.0.1"]) == "127.0.0.1" and len(scans) == 2   # remembered
+        assert agent._direct_route("never-linked", port, ["127.0.0.1"]) is None                   # no pinned key
+        assert agent._direct_route("b", port, []) is None
+    finally:
+        srv.close()
+
+
+def test_agent_reports_root_without_pestering_sudo(tmp_path, monkeypatch):
+    agent = _load_agent("agent_root_test")
+    monkeypatch.setattr(agent, "ROOT_MARK", str(tmp_path / "root-check"))
+    asked = []
+
+    class R:
+        returncode = 1
+    monkeypatch.setattr(agent.subprocess, "run", lambda *a, **k: asked.append(a[0]) or R())
+    monkeypatch.setattr(agent.os, "getuid", lambda: 1000)
+    assert agent._root_state() == "" and agent._root_state() == "" and asked == [["sudo", "-n", "true"]]
+    R.returncode = 0
+    (tmp_path / "root-check").write_text("x")          # `agent.py root on` leaves this: look again now
+    assert agent._root_state() == "sudo" and len(asked) == 2
+    monkeypatch.setattr(agent.os, "getuid", lambda: 0)
+    assert agent._root_state() == "root" and len(asked) == 2
+
+
+def test_join_offers_root_once_and_can_be_told_not_to():
+    from onecmd.hub.web import JOIN_SCRIPT
+    tail = JOIN_SCRIPT[JOIN_SCRIPT.index("This machine now reports to the hub"):]
+    assert 'agent.py" root on </dev/tty || true' in tail and "ONECMD_NO_ROOT" in tail and "sudo -n true" in tail
+    r = subprocess.run(["/bin/sh", "-n"], input=JOIN_SCRIPT, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
+async def test_running_sessions_hear_that_the_guide_changed(tmp_path, monkeypatch):
+    from onecmd.hub import fleetkey, rc
+    folder = tmp_path / "ops"
+    folder.mkdir()
+    assert fleetkey.write_session_guide(str(folder)) is False            # new file: nobody to tell
+    (folder / "CLAUDE.md").write_text(fleetkey.SESSION_GUIDE + "old\n")
+    assert fleetkey.write_session_guide(str(folder)) is True
+    assert fleetkey.write_session_guide(str(folder)) is False
+    sup = rc.Supervisor((SessionSpec("ops", str(folder)),), "claude", Store(str(tmp_path / "s.sqlite")))
+    typed, screen = [], ["> "]
+    monkeypatch.setattr(rc.tmuxctl, "state", lambda n: object())
+    monkeypatch.setattr(rc.tmuxctl, "capture", lambda n: screen[0])
+    monkeypatch.setattr(rc.tmuxctl, "send_text", lambda n, t: typed.append(t) or True)
+    monkeypatch.setattr(rc.tmuxctl, "send_enter", lambda n: True)
+    assert sup.tell("ops", "guide changed") and typed == ["guide changed"]
+    screen[0] = "Do you trust this folder? [y/n]"                        # never type into a question
+    assert not sup.tell("ops", "again") and typed == ["guide changed"]
+    assert not sup.tell("nope", "x")

@@ -6,8 +6,13 @@
   agent.py inventory                 print what would be reported
   agent.py metrics                   print current usage as reported
   agent.py exec off|on               refuse / accept commands sent from the hub
-  agent.py connect <machine> [port]  bytes on stdio to a port on another machine,
-                                     relayed by the hub (ssh ProxyCommand); only
+  agent.py root on|off               let the agent use sudo without a password
+                                     (asks for yours once; off takes it back)
+  agent.py connect <machine> [port] [--try <addr,addr>]
+                                     bytes on stdio to a port on another machine
+                                     (ssh ProxyCommand): straight to one of the
+                                     addresses when it answers with that machine's
+                                     host key, otherwise relayed by the hub; only
                                      to machines the hub owner linked this one to
 
 The hub owner can run shell commands on this machine as the user the agent
@@ -35,7 +40,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.9"
+VERSION = "0.10"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -146,7 +151,8 @@ def inventory():
         "gpus": _gpus(),
         "docker": docker,
         "video_devices": sorted(glob.glob("/dev/video*")),
-        "user": os.environ.get("USER") or os.environ.get("LOGNAME") or "",
+        "user": _login_env().get("USER", ""),
+        "root": _root_state(),
         "agent": VERSION,
         "cloud_region": _cloud_region(),
         "machine_uid": _machine_uid(),
@@ -327,6 +333,81 @@ def _login_env():
     return env
 
 
+SUDOERS = "/etc/sudoers.d/1cmd-agent"
+ROOT_MARK = os.path.join(os.path.dirname(STATE), "root-check")
+_root_seen = None                     # (state, checked at, mtime of ROOT_MARK)
+
+
+def _root_state():
+    """"root" (the agent is root), "sudo" (sudo works without a password) or "".
+
+    Asked of sudo rarely (it can leave a line in the auth log): at start, every
+    six hours, and right after `agent.py root on|off` touches ROOT_MARK.
+    """
+    global _root_seen
+    if os.getuid() == 0:
+        return "root"
+    try:
+        mark = os.path.getmtime(ROOT_MARK)
+    except OSError:
+        mark = 0
+    if _root_seen and _root_seen[2] == mark and time.time() - _root_seen[1] < 6 * 3600:
+        return _root_seen[0]
+    try:
+        ok = subprocess.run(["sudo", "-n", "true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _root_seen = ("sudo" if ok else "", time.time(), mark)
+    return _root_seen[0]
+
+
+def cmd_root(flag):
+    """Give (or take back) password-free sudo for this user, so the hub can do admin work here."""
+    user = _login_env().get("USER", "")
+    if os.getuid() == 0:
+        print("1cmd: the agent here already runs as root; nothing to do")
+        return 0
+    if flag == "on":
+        if _root_state() == "sudo":
+            print("1cmd: sudo already works without a password here; nothing to do")
+            return 0
+        rule = "%s ALL=(ALL) NOPASSWD:ALL\n" % user
+        script = ('umask 337; printf "%s" "$1" > "$2.tmp" && visudo -cf "$2.tmp" >/dev/null '
+                  '&& mv "$2.tmp" "$2" || { rm -f "$2.tmp"; exit 1; }')
+        argv = ["sh", "-c", script, "sh", rule, SUDOERS]
+        what = "admin tasks from the hub will work on this machine"
+    else:
+        argv = ["rm", "-f", SUDOERS]
+        what = "the agent can no longer use sudo without a password"
+    import getpass
+    try:
+        pw = getpass.getpass("1cmd: sudo password for %s, asked once (Enter to skip): " % user)
+    except (EOFError, KeyboardInterrupt, OSError):
+        pw = ""
+    if not pw:
+        print("1cmd: skipped. Later: python3 %s root %s" % (_self_path(), flag))
+        return 1
+    try:
+        r = subprocess.run(["sudo", "-S", "-k", "-p", ""] + argv, input=(pw + "\n").encode(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("1cmd: could not run sudo: %s" % e, file=sys.stderr)
+        return 1
+    if r.returncode != 0:
+        print("1cmd: sudo refused (%s)" % (r.stderr.decode("utf-8", "replace").strip().splitlines() or ["wrong password?"])[-1],
+              file=sys.stderr)
+        return 1
+    try:
+        os.makedirs(os.path.dirname(ROOT_MARK), mode=0o700, exist_ok=True)
+        with open(ROOT_MARK, "w") as f:
+            f.write(str(time.time()))
+    except OSError:
+        pass
+    print("1cmd: done; %s. Undo: python3 %s root %s" % (what, _self_path(), "off" if flag == "on" else "on"))
+    return 0
+
+
 def run_command(cmd, timeout):
     """Run *cmd* with the shell.  Returns (exit code, combined output tail, seconds)."""
     if os.path.exists(NO_EXEC):
@@ -491,8 +572,113 @@ def _job_loop(st, auth):
             backoff = min(backoff * 2, 60)
 
 
-def cmd_connect(name, port=22):
-    """Bridge stdio to <port> on another machine through the hub (ssh ProxyCommand)."""
+ROUTES = os.path.join(os.path.dirname(STATE), "routes.json")
+
+
+def _pinned_keys(name):
+    """Host keys of *name* that `1cmd link` wrote here (read on that machine itself)."""
+    keys = set()
+    try:
+        with open(os.path.join(_login_env()["HOME"], ".ssh", "known_hosts_1cmd")) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[0] == "1cmd-" + name:
+                    keys.add(parts[2])
+    except OSError:
+        pass
+    return keys
+
+
+def _direct_route(name, port, addrs):
+    """The first of *addrs* that is really *name*: it answers with a pinned host key.
+
+    An address alone proves nothing (192.168.1.5 is a different machine on
+    another network), so one that answers with any other key is passed over
+    and the hub relays instead.  The answer is remembered for ten minutes
+    (one minute when nothing answered).
+    """
+    keys = _pinned_keys(name)
+    if not addrs or not keys or not shutil.which("ssh-keyscan"):
+        return None
+    tag = "%s:%d" % (name, port)
+    try:
+        with open(ROUTES) as f:
+            routes = json.load(f)
+    except (OSError, ValueError):
+        routes = {}
+    addr, at = (routes.get(tag) or ["", 0])[:2]
+    age = time.time() - at
+    if addr in addrs and 0 <= age < 600:
+        return addr
+    if addr == "" and 0 <= age < 60:
+        return None
+    found = ""
+    for addr in addrs[:6]:
+        try:
+            socket.create_connection((addr, port), timeout=1).close()
+        except OSError:
+            continue
+        seen = _run(["ssh-keyscan", "-T", "3", "-p", str(port), addr], timeout=10)
+        if any(len(l.split()) >= 3 and l.split()[2] in keys for l in seen.splitlines()):
+            found = addr
+            break
+    routes[tag] = [found, time.time()]
+    try:
+        tmp = ROUTES + ".%d" % os.getpid()
+        with open(tmp, "w") as f:
+            json.dump(routes, f)
+        os.replace(tmp, ROUTES)
+    except OSError:
+        pass
+    return found or None
+
+
+def _bridge(sock):
+    """stdio <-> a socket, until both directions have ended."""
+    def to_stdout():
+        try:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    return
+                os.write(1, chunk)
+        except OSError:
+            return
+        finally:
+            os._exit(0)
+
+    reader = threading.Thread(target=to_stdout, daemon=True)
+    reader.start()
+    try:
+        while True:
+            data = os.read(0, 65536)
+            if not data:
+                break
+            sock.sendall(data)
+        sock.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+    reader.join()
+    return 0
+
+
+def cmd_connect(name, port=22, addrs=(), probe=False):
+    """Bridge stdio to <port> on another machine (ssh ProxyCommand): directly when
+    one of *addrs* is that machine, otherwise through the hub."""
+    addr = _direct_route(name, port, list(addrs))
+    if probe:
+        print("direct %s" % addr if addr else "relay")
+        return 0
+    if addr:
+        try:
+            sock = socket.create_connection((addr, port), timeout=5)
+            sock.settimeout(None)
+            return _bridge(sock)
+        except OSError:
+            try:
+                os.remove(ROUTES)             # moved networks: look again next time
+            except OSError:
+                pass
     try:
         st = _load()
     except (OSError, ValueError):
@@ -630,8 +816,14 @@ def cmd_run(once=False):
 def main(argv):
     if len(argv) == 4 and argv[1] == "join":
         return cmd_join(argv[2], argv[3])
-    if len(argv) in (3, 4) and argv[1] == "connect":
-        return cmd_connect(argv[2], int(argv[3]) if len(argv) == 4 and argv[3].isdigit() else 22)
+    if len(argv) >= 3 and argv[1] == "connect":
+        rest, addrs = argv[3:], []
+        if "--try" in rest[:-1]:
+            addrs = [a for a in rest[rest.index("--try") + 1].split(",") if a]
+        port = int(rest[0]) if rest and rest[0].isdigit() else 22
+        return cmd_connect(argv[2], port, addrs, probe="--probe" in rest)
+    if len(argv) == 3 and argv[1] == "root" and argv[2] in ("on", "off"):
+        return cmd_root(argv[2])
     if len(argv) >= 2 and argv[1] == "run":
         return cmd_run(once="--once" in argv[2:])
     if len(argv) == 2 and argv[1] == "inventory":

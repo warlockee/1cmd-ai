@@ -15,8 +15,8 @@
                                   the agent's user, up to 600 s, output at the end)
   1cmd link <from> [user@]<to>    let machine <from> ssh to machine <to>: a key
                                   of its own, installed on <to>, and `ssh <to>`
-                                  on <from>, direct when it can reach <to>,
-                                  otherwise relayed by the hub
+                                  on <from>; each connection goes direct when
+                                  <to> is reachable, otherwise through the hub
   1cmd unlink <from> <to>         take that back
   1cmd links                      list them
   1cmd mcp                        the same as MCP tools on stdio, for any agent
@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import select
 import socket
+import subprocess
 import sys
 
 PROXY_HOST = os.environ.get("ONECMD_PROXY_HOST", "127.0.0.1")
@@ -268,7 +269,11 @@ def main(argv: list[str] | None = None) -> int:
             user = m.inventory.get("user") or ""
         # Host m-* in ~/.ssh/config supplies the ProxyCommand and the fleet key.
         dest = f"{user}@m-{name}" if user else f"m-{name}"
-        os.execvp("ssh", ["ssh", dest, *rest])
+        code = subprocess.call(["ssh", dest, *rest])
+        if code == 255:                 # say what else works, where it is needed
+            sys.stderr.write(f"1cmd: if that was ssh itself failing: `1cmd exec {name} -- <command>` runs through the "
+                             f"machine's agent with no ssh, also to look at and repair ssh there.\n")
+        return code
     if argv and argv[0] in ("ls", "run"):
         return _pool_cmd(argv)
     if argv and argv[0] == "exec":

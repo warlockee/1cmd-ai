@@ -236,7 +236,19 @@ function ops(m){const st=S(m.name),p=$("div","ops");
     ex.onclick=act(st,()=>post("/dash/machine",{name:m.name,action:"exec",value:m.exec_ok===false}));
     fg.onclick=()=>{st.mode="forget";render(last)};
     a.append(ssh,ren,ex,fg)}
-  p.append(a);if(st.err)p.append($("div","err",st.err));return p}
+  p.append(a);p.append(linkBox(st,m));if(st.err)p.append($("div","err",st.err));return p}
+function linkBox(st,m){const b=$("div","admin"),mine=(last.links||[]).filter(l=>l[0]===m.name),others=last.machines.filter(x=>x.name!==m.name&&!mine.some(l=>l[1]===x.name));
+  mine.forEach(l=>{const s=$("span","line"),un=$("button","btn sm","Unlink");s.append($("code",null,"ssh "+l[1]),document.createTextNode(" works on "+m.name+" "));
+    un.onclick=act(st,async()=>{st.linkMsg="";await post("/dash/link",{from:m.name,to:l[1],action:"unlink"})});s.append(un);b.append(s)});
+  if(others.length){const f=$("form","line"),sel=$("select","txtin"),u=$("input","txtin"),go=$("button","btn sm",st.linking?"Linking\u2026":"Link");
+    others.forEach(x=>{const o=$("option",null,x.name);o.value=x.name;sel.append(o)});if(st.linkTo)sel.value=st.linkTo;sel.onchange=()=>{st.linkTo=sel.value};
+    sel.setAttribute("aria-label","Machine that "+m.name+" should reach");sel.dataset.key="lnk:"+m.name;
+    u.placeholder="user there (optional)";u.maxLength=32;u.spellcheck=false;u.autocomplete="off";u.setAttribute("autocapitalize","off");u.value=st.linkUser||"";u.oninput=()=>{st.linkUser=u.value};u.dataset.key="lnu:"+m.name;
+    u.setAttribute("aria-label","Account on that machine");go.type="submit";go.disabled=!!st.linking;
+    f.onsubmit=e=>{e.preventDefault();const to=(u.value.trim()?u.value.trim()+"@":"")+sel.value;st.linking=true;st.linkMsg="";render(last);
+      act(st,async()=>{try{st.linkMsg=(await post("/dash/link",{from:m.name,to,action:"link"})).message}finally{st.linking=false}})()};
+    f.append(document.createTextNode("Let "+m.name+" ssh to "),sel,u,go);b.append(f)}
+  if(st.linkMsg)b.append($("div","note",st.linkMsg));return b}
 // ---- panels above the board
 function addPanel(){const st=S("+"),p=$("section","panel");p.append($("h2",null,"Add a machine"));
   const get=kind=>act(st,async()=>{const d=await post("/dash/join",{kind});if(kind==="once"){st.once=d.line;st.minutes=d.minutes}else{st.invite=d.line;st.approval=d.approval}});

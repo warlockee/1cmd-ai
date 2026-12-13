@@ -140,22 +140,36 @@ pool is available as MCP tools (pool_list, pool_run) via `1cmd mcp`.
 
     1cmd exec <machine> -- 'id; ls ~/.ssh'       # up to 600 s with -t; output at the end
 
-It runs as the agent's user (`1cmd ls` shows it; some machines run it as root),
-so you can repair access yourself: install or start sshd, fix authorized_keys,
-create a user. `1cmd run` falls back to it on its own when ssh fails. Do not ask
-the owner to paste commands on a machine or to send passwords: the owner joined
-it, which already gives you this channel. Ask only when a step needs a password
-(sudo) that the agent's user does not have.
+It runs as the agent's user, so you can repair access yourself: install or
+start sshd, fix authorized_keys, create a user. `1cmd run` falls back to it on
+its own when ssh fails. Do not ask the owner to paste commands on a machine or
+to send passwords: the owner joined it, which already gives you this channel.
+
+## Root on a machine
+
+The USER column of `1cmd ls` says what you have there:
+
+    root          the agent is root: everything works
+    name+sudo     `sudo -n <command>` works without a password
+    name          no root. Do what the user can do (most things: ~/.local, conda,
+                  user services). When a step truly needs root, ask the owner
+                  for one thing only, once per machine, run there:
+                      python3 ~/.1cmd/agent.py root on
+                  It asks for their sudo password a single time; after that the
+                  column shows name+sudo and you never need to ask again.
 
 ## Machine to machine
 
     1cmd link <from> <to>       # then, on <from>: ssh <to>, scp, rsync
     1cmd links                  # what is linked; 1cmd unlink <from> <to>
 
-It makes a key on <from>, installs it on <to>, and writes `Host <to>` into
-<from>'s ~/.ssh/config: direct if <from> can reach <to>'s address (same LAN,
-VPN), otherwise relayed by the hub (works across NAT, slower for big files).
-Use it instead of copying keys by hand.
+    1cmd link <from> user@<to>  # log in to another account on <to> (needs root there)
+
+It makes a key on <from>, installs it on <to>, pins <to>'s host keys, and
+writes `Host <to>` into <from>'s ~/.ssh/config. Every connection then finds its
+own way: straight to <to> when one of its addresses answers (same LAN, VPN,
+public address), otherwise relayed by the hub (works across NAT, slower for big
+files). Use it instead of copying keys by hand.
 
 Some machines belong to other organisations (for example a company lab).
 Read before you change anything there, prefer non-destructive commands, and
@@ -178,13 +192,14 @@ def ensure_mcp(claude_bin: str, cli: str | None = None) -> None:
         log.warning("could not register the 1cmd MCP server: %s", exc)
 
 
-def write_session_guide(folder: str) -> None:
+def write_session_guide(folder: str) -> bool:
     """CLAUDE.md for Claude Code, AGENTS.md for Codex and others.
 
     A file the hub wrote (it starts with the guide's title) is brought up to
-    date; a file of yours is never touched.
+    date; a file of yours is never touched.  True when an existing guide changed.
     """
     title = SESSION_GUIDE.splitlines()[0]
+    changed = False
     for name in ("CLAUDE.md", "AGENTS.md"):
         path = Path(folder) / name
         try:
@@ -192,6 +207,8 @@ def write_session_guide(folder: str) -> None:
                 text = path.read_text()
                 if not text.startswith(title) or text == SESSION_GUIDE:
                     continue
+                changed = True
             path.write_text(SESSION_GUIDE)
         except OSError as exc:
             log.warning("could not write %s: %s", path, exc)
+    return changed

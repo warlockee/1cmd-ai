@@ -40,6 +40,8 @@ def snapshot(reg: Registry) -> list[dict[str, Any]]:
         out.append({
             "name": m.name, "id": m.id, "online": online, "access": bool(m.exec_ok),
             "user": inv.get("user") or "", "labels": list(m.labels),
+            # "root": the agent is root; "sudo": sudo needs no password; "": neither
+            "root": "root" if inv.get("user") == "root" else (inv.get("root") or ""),
             "seen_s_ago": max(0, round(now - m.last_seen)),
             "cpus": inv.get("cpus"), "cpu_pct": mt.get("cpu"),
             "mem_free_gb": _gb(mem_t - mem_u) if isinstance(mem_t, (int, float)) and isinstance(mem_u, (int, float)) else None,
@@ -52,7 +54,7 @@ def snapshot(reg: Registry) -> list[dict[str, Any]]:
 
 
 def table(snap: list[dict[str, Any]]) -> str:
-    rows = [("MACHINE", "STATE", "GPU FREE", "VRAM FREE", "CPU", "MEM FREE", "DISK FREE", "LABELS")]
+    rows = [("MACHINE", "STATE", "GPU FREE", "VRAM FREE", "CPU", "MEM FREE", "DISK FREE", "USER", "LABELS")]
     for m in snap:
         state = "offline" if not m["online"] else ("access off" if not m["access"] else "online")
         if m["gpus_total"]:
@@ -65,6 +67,8 @@ def table(snap: list[dict[str, Any]]) -> str:
         f = lambda v, unit: "-" if v is None else f"{round(v)} {unit}"
         rows.append((m["name"], state, gpu, vram,
                      "-" if m["cpu_pct"] is None else f"{round(m['cpu_pct'])}% of {m['cpus']}",
-                     f(m["mem_free_gb"], "GB"), f(m["disk_free_gb"], "GB"), ",".join(m["labels"]) or "-"))
+                     f(m["mem_free_gb"], "GB"), f(m["disk_free_gb"], "GB"),
+                     (m["user"] or "-") + ("+sudo" if m["root"] == "sudo" else ""),
+                     ",".join(m["labels"]) or "-"))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)

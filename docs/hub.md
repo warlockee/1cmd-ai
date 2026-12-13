@@ -173,16 +173,40 @@ log in.
 
 ### Machine to machine: `1cmd link`
 
-`1cmd link <from> [user@]<to>` lets one machine ssh to another, set up end to
-end through the agents: `<from>` gets a key of its own (`~/.ssh/id_1cmd_peer`),
-it is added to `authorized_keys` on `<to>`, and `<from>`'s `~/.ssh/config` gets
-a `Host <to>` block, so `ssh <to>`, `scp` and `rsync` work there. The block
-points at `<to>`'s own address when `<from>` can reach it (same LAN, VPN);
-otherwise at the hub, which relays the connection
-(`ProxyCommand python3 ~/.1cmd/agent.py connect <to>`) across any NAT. The hub
-relays only for links made this way, and only in that direction. `user@` picks
-another account on `<to>` (its agent must run as root). `1cmd links` lists
-them; `1cmd unlink <from> <to>` removes the key and the block again.
+`1cmd link <from> [user@]<to>` (also `.link` in Telegram, and "Let … ssh to" under
+Manage on the dashboard) lets one machine ssh to another, set up end to end
+through the agents: `<from>` gets a key of its own (`~/.ssh/id_1cmd_peer`), it
+is added to `authorized_keys` on `<to>`, `<to>`'s ssh host keys are read on
+`<to>` itself and pinned on `<from>`, and `<from>`'s `~/.ssh/config` gets a
+`Host <to>` block, so `ssh <to>`, `scp` and `rsync` work there.
+
+Each connection picks its own route
+(`ProxyCommand python3 ~/.1cmd/agent.py connect <to> 22 --try <addresses>`):
+straight to one of `<to>`'s addresses (its LAN and VPN addresses, and the public
+one the hub sees it at) when that address answers with the pinned host key,
+otherwise through the hub, which relays across any NAT. An address that answers
+with another key is a different machine on another network and is passed over.
+A laptop that moves between networks keeps working, and a relayed link becomes
+direct by itself once a route exists. The hub relays only for links made this
+way, and only in that direction. `user@` picks another account on `<to>` (needs
+root there, see below). `1cmd links` lists them; `1cmd unlink <from> <to>`
+removes the key and the block again.
+
+### Root on a machine
+
+The agent does what its user can do. `1cmd ls` shows that user, as `root`,
+`name+sudo` (sudo works without a password) or just `name`. For the last kind,
+admin work (packages, users, services) needs the one thing only the machine's
+owner has, the sudo password, so it is asked for once instead of every time:
+
+    python3 ~/.1cmd/agent.py root on      # on that machine; `root off` undoes it
+
+It asks for the password a single time and writes `/etc/sudoers.d/1cmd-agent`
+(checked with `visudo`), after which `sudo -n` works for the agent and for
+sessions on the hub. The join line offers the same step when it is run at a
+terminal by a user whose sudo needs a password (Enter skips it;
+`ONECMD_NO_ROOT=1` never asks). Skip it on machines where the hub should not
+have root.
 
 For `.join` to work the hub needs an address machines can reach, with TLS:
 
@@ -210,6 +234,7 @@ machine secret travel over this address.
 | `.machines` | Machines in this hub, online state, hardware |
 | `.run [-t secs] <machine\|label\|all> <command>` | Run a shell command and get the output |
 | `.exec <machine> on\|off` | Allow or forbid commands on a machine (default on) |
+| `.link <from> [user@]<to>` | Let one machine ssh to another; `.unlink` undoes it, `.links` lists |
 | `.rename <machine> <new name>` | Rename a machine |
 | `.label <machine> <label>...` / `.unlabel ...` | Group machines (e.g. `company`, `home`); `.machines <label>` and the dashboard filter by label |
 | `.forget <machine>` | Remove a machine |

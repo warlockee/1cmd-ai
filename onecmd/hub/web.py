@@ -98,6 +98,13 @@ else
   echo "1cmd: no systemd here; agent started in the background (will not survive a reboot)"
 fi
 echo "1cmd: done. This machine now reports to the hub."
+# Admin work from the hub (installing packages, adding users) needs root here.
+# Ask once now, instead of every time later; Enter skips it.
+if [ "$(id -u)" != 0 ] && [ "${ONECMD_NO_ROOT:-}" != 1 ] && command -v sudo >/dev/null 2>&1 \
+   && ! sudo -n true 2>/dev/null && [ -r /dev/tty ]; then
+  echo "1cmd: to let the hub also do admin tasks here (sudo without a password for $(id -un)):"
+  python3 "$DIR/agent.py" root on </dev/tty || true
+fi
 '''
 
 BLOCKED_SCRIPT = ("#!/bin/sh\necho '1cmd: too many wrong join codes from here. "
@@ -226,6 +233,7 @@ def create_app(registry: Registry, public_url: str,
                      "inventory": {k: m.inventory.get(k) for k in ("gpus", "cpus", "mem_mb", "os", "docker")},
                      "labels": list(m.labels), "metrics": m.metrics, "exec_ok": m.exec_ok,
                      "user": m.inventory.get("user") or "",
+                     "root": "root" if m.inventory.get("user") == "root" else (m.inventory.get("root") or ""),
                      "agent_current": bool(m.metrics) and m.metrics.get("agent_sha") == agent_sha[:12]}
                     for m in registry.list()]
         from onecmd.hub.checks import CHECKS
@@ -234,6 +242,7 @@ def create_app(registry: Registry, public_url: str,
                    for m in registry.list(pending=True)]
         return JSONResponse({"machines": machines, "pending": len(waiting), "waiting": waiting,
                              "actions": hub is not None and broker is not None,
+                             "links": registry.peer_links(),
                              "checks": [[k, v[0]] for k, v in CHECKS.items()],
                              "invite_on": registry.invite_key() is not None,
                              "update_cmd": update_cmd}, headers=_NO_STORE)
@@ -379,6 +388,24 @@ def create_app(registry: Registry, public_url: str,
             await hub.tell_owner(f"Dashboard: {name} was removed from the hub.")
             return JSONResponse({"forgotten": name}, headers=_NO_STORE)
         return JSONResponse({"error": "bad request"}, status_code=400)
+
+    @app.post("/dash/link")
+    async def dash_link(request: Request):
+        """Let one machine ssh to another, or take that back."""
+        from fastapi.responses import JSONResponse
+        refused = _guard(request, need_hub=True)
+        if refused is not None:
+            return refused
+        data = await _json(request)
+        src, dst, action = data.get("from"), data.get("to"), data.get("action")
+        if (not isinstance(src, str) or not isinstance(dst, str) or action not in ("link", "unlink")
+                or not src or not dst or len(src) + len(dst) > 200 or any(c.isspace() for c in src + dst)):
+            return JSONResponse({"error": "bad request"}, status_code=400)
+        ok, msg = await hub.peer_link(action, src, dst)
+        log.info("dashboard: %s %s -> %s: %s", action, src, dst, "ok" if ok else msg)
+        if not ok:
+            return JSONResponse({"error": msg}, status_code=400)
+        return JSONResponse({"message": msg}, headers=_NO_STORE)
 
     @app.post("/dash/join")
     async def dash_join(request: Request):

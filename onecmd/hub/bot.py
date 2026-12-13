@@ -71,6 +71,7 @@ HELP = (
     ".machines — machines in this hub\n"
     ".run <machine|label|all> <command> — run a shell command (add -t 300 for a longer limit)\n"
     ".exec <machine> on|off — allow or forbid commands on a machine\n"
+    ".link <from> [user@]<to> — let one machine ssh to another; .unlink undoes; .links lists\n"
     ".rename <machine> <new name> — rename a machine\n"
     ".label <machine> <label>... — tag a machine (e.g. company); .unlabel removes\n"
     ".machines <label> — only machines with that label\n"
@@ -256,6 +257,20 @@ class Hub:
             else:
                 await self._say(connector, chat_id, f"{name}: commands from the hub are now {flag}."
                                 + ("" if flag == "on" else " Anything queued for it is dropped."))
+        elif cmd == ".links":
+            links = self._registry.peer_links() if self._registry else []
+            await self._say(connector, chat_id, html.escape(
+                "\n".join(f"{a} -> {b}" for a, b in links) if links
+                else "No links. Make one: .link <from> [user@]<to>"))
+        elif cmd in (".link", ".unlink"):
+            parts = rest.split()
+            if len(parts) != 2:
+                await self._say(connector, chat_id, f"Usage: {cmd} &lt;from&gt; [user@]&lt;to&gt;")
+            else:
+                if cmd == ".link":
+                    await self._say(connector, chat_id, html.escape(f"Linking {parts[0]} -> {parts[1]} ..."))
+                _, msg = await self.peer_link(cmd[1:], parts[0], parts[1])
+                await self._say(connector, chat_id, html.escape(msg))
         elif cmd in (".label", ".unlabel"):
             parts = rest.split()
             if self._registry is None or len(parts) < 2:
@@ -536,6 +551,18 @@ class Hub:
             self._broker.abandon(fut, "")
             return jobs_mod.Result(None, "", 0.0, f"no answer within {timeout + 20}s; "
                                    "the command may still be running there")
+
+    async def peer_link(self, action: str, src: str, dst: str) -> tuple[bool, str]:
+        """link or unlink two machines (see peerlink); the work is done by their agents."""
+        if self._registry is None or self._broker is None:
+            return False, "Machines are not set up on this hub."
+        from onecmd.hub import peerlink
+        from onecmd.hub.cli import agent_exec
+        try:
+            return await asyncio.to_thread(peerlink.do, self._registry, action, src, dst, agent_exec)
+        except Exception as exc:                      # never take the bot down with it
+            log.exception("%s %s -> %s failed", action, src, dst)
+            return False, f"{action} failed: {exc}"
 
     async def tell_owner(self, text: str) -> None:
         """A line in the owner's Telegram chat (escaped here)."""
