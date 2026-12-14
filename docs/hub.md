@@ -205,6 +205,24 @@ unit and kill its whole cgroup); an agent from before 0.11 adds the two lines
 to its unit when it updates. Machine-wide policy above that, such as
 systemd-oomd on `user.slice`, is the machine owner's and is not touched.
 
+### How the agent is kept running, and what it warns about
+
+`python3 ~/.1cmd/agent.py service` (the join line runs it) installs the agent
+as the best kind of service the machine and user allow: a system service for
+root; a systemd user service with lingering; a system service running as the
+user when there is no user session to hold one but sudo works; a launchd agent
+on macOS. Only when none of these is possible does it run as a plain
+background process (started at boot by cron), and it says so, with what an
+admin has to allow. Run the command again later to move such an agent into a
+real service.
+
+Every agent reports what can go wrong where it runs, and the hub tells you
+once per machine (Telegram, and a "Risk" line on the dashboard): `no-service`
+for the plain background process, and `oomd:<unit>` when systemd-oomd is set to
+kill whole groups at any level above the agent (it would end a tmux and all
+its jobs at once under memory pressure). The agent looks at every level of its
+cgroup path, not one.
+
 ### Root on a machine
 
 The agent does what its user can do. `1cmd ls` shows that user, as `root`,

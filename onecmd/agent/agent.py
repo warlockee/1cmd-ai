@@ -6,6 +6,8 @@
   agent.py inventory                 print what would be reported
   agent.py metrics                   print current usage as reported
   agent.py exec off|on               refuse / accept commands sent from the hub
+  agent.py service                   run the agent as a service (systemd, launchd),
+                                     the best kind this machine and user allow
   agent.py root on|off               let the agent use sudo without a password
                                      (asks for yours once; off takes it back)
   agent.py connect <machine> [port] [--try <addr,addr>]
@@ -40,7 +42,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.11"
+VERSION = "0.12"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -153,6 +155,7 @@ def inventory():
         "video_devices": sorted(glob.glob("/dev/video*")),
         "user": _login_env().get("USER", ""),
         "root": _root_state(),
+        "risks": _risks(),
         "agent": VERSION,
         "cloud_region": _cloud_region(),
         "machine_uid": _machine_uid(),
@@ -451,6 +454,161 @@ def _protect_unit(path=None, reload=True):
     if reload:
         _run(["systemctl"] + ([] if os.getuid() == 0 else ["--user"]) + ["daemon-reload"], timeout=30)
     return True
+
+
+LAUNCHD = "ai.1cmd.agent"
+
+
+def _sh(argv, timeout=60):
+    """Run quietly; True when it exits 0."""
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=timeout).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _unit_text(user=None, wanted="default.target"):
+    env = _login_env()
+    lines = ["[Unit]", "Description=1cmd machine agent", "After=network-online.target",
+             "Wants=network-online.target", "", "[Service]"]
+    if user:
+        lines.append("User=" + user)
+    lines += ["Environment=HOME=" + env["HOME"], "ExecStart=%s %s run" % (sys.executable, _self_path()),
+              "Restart=on-failure", "RestartSec=10"] + list(UNIT_WANTS) + ["", "[Install]", "WantedBy=" + wanted, ""]
+    return "\n".join(lines)
+
+
+def _stop_strays():
+    """End agents of this user started outside the service about to be installed."""
+    _sh(["pkill", "-u", str(os.getuid()), "-f", _self_path() + " run"])
+    if shutil.which("crontab"):
+        try:
+            old = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=20).stdout.decode()
+            keep = [l for l in old.splitlines() if "1cmd/agent.py run" not in l]
+            if len(keep) != len(old.splitlines()):
+                subprocess.run(["crontab", "-"], input=("\n".join(keep) + "\n").encode(), timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def cmd_service():
+    """Run the agent as the best kind of service this machine and user allow.
+
+    Used by the join line, and by hand later (after `root on`, or once an
+    admin enabled lingering) to move an agent that runs unprotected into one.
+    """
+    env = _login_env()
+    user, home, uid = env["USER"], env["HOME"], os.getuid()
+    me, log_path = _self_path(), os.path.join(os.path.dirname(STATE), "agent.log")
+    if platform.system() == "Darwin":
+        plist = os.path.join(home, "Library", "LaunchAgents", LAUNCHD + ".plist")
+        os.makedirs(os.path.dirname(plist), exist_ok=True)
+        import plistlib
+        with open(plist, "wb") as f:
+            plistlib.dump({"Label": LAUNCHD, "ProgramArguments": [sys.executable, me, "run"], "RunAtLoad": True,
+                           "KeepAlive": True, "StandardOutPath": log_path, "StandardErrorPath": log_path}, f)
+        for domain in ("gui/%d" % uid, "user/%d" % uid):
+            _sh(["launchctl", "bootout", domain + "/" + LAUNCHD])
+        for domain in ("gui/%d" % uid, "user/%d" % uid):
+            _stop_strays()
+            if _sh(["launchctl", "bootstrap", domain, plist]):
+                print("1cmd: the agent runs as a launchd service (%s); it starts again at login" % domain)
+                return 0
+        os.remove(plist)
+    elif shutil.which("systemctl"):
+        if uid != 0 and "XDG_RUNTIME_DIR" not in os.environ and os.path.isdir("/run/user/%d" % uid):
+            os.environ["XDG_RUNTIME_DIR"] = "/run/user/%d" % uid
+        user_unit = os.path.join(home, ".config", "systemd", "user", "onecmd-agent.service")
+        system_unit = "/etc/systemd/system/onecmd-agent.service"
+        if uid == 0:
+            with open(system_unit, "w") as f:
+                f.write(_unit_text(wanted="multi-user.target"))
+            _stop_strays()
+            if _sh(["systemctl", "daemon-reload"]) and _sh(["systemctl", "enable", "onecmd-agent"]) \
+                    and _sh(["systemctl", "restart", "onecmd-agent"]):
+                print("1cmd: the agent runs as a system service")
+                return 0
+        elif _sh(["systemctl", "--user", "show-environment"]):
+            os.makedirs(os.path.dirname(user_unit), exist_ok=True)
+            with open(user_unit, "w") as f:
+                f.write(_unit_text())
+            _stop_strays()
+            if _sh(["systemctl", "--user", "daemon-reload"]) and _sh(["systemctl", "--user", "enable", "onecmd-agent"]) \
+                    and _sh(["systemctl", "--user", "restart", "onecmd-agent"]):
+                print("1cmd: the agent runs as a user service")
+                if not (_sh(["loginctl", "enable-linger", user]) or _sh(["sudo", "-n", "loginctl", "enable-linger", user])):
+                    print("1cmd: it stops when you log out, until an admin runs: sudo loginctl enable-linger %s" % user)
+                return 0
+        elif _sh(["sudo", "-n", "true"]):               # no user session to hold it: a system service as this user
+            tmp = os.path.join(os.path.dirname(STATE), "unit.tmp")
+            with open(tmp, "w") as f:
+                f.write(_unit_text(user=user, wanted="multi-user.target"))
+            _stop_strays()
+            ok = (_sh(["sudo", "-n", "install", "-m", "644", tmp, system_unit])
+                  and _sh(["sudo", "-n", "systemctl", "daemon-reload"])
+                  and _sh(["sudo", "-n", "systemctl", "enable", "onecmd-agent"])
+                  and _sh(["sudo", "-n", "systemctl", "restart", "onecmd-agent"]))
+            os.remove(tmp)
+            if ok:
+                print("1cmd: the agent runs as a system service, as %s" % user)
+                return 0
+    # Nothing to hold it: a background process, started again at boot by cron where there is one.
+    _stop_strays()
+    with open(log_path, "ab") as out:
+        subprocess.Popen([sys.executable, me, "run"], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                         start_new_session=True)
+    boot = False
+    if shutil.which("crontab"):
+        try:
+            old = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20).stdout.decode()
+            line = "@reboot %s %s run >%s 2>&1" % (sys.executable, me, log_path)
+            boot = subprocess.run(["crontab", "-"], input=(old.rstrip("\n") + "\n" + line + "\n").lstrip("\n").encode(),
+                                  timeout=20).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+    print("1cmd: no service manager is available to this user here, so the agent runs as a plain\n"
+          "background process%s. That works, with two limits: nothing restarts it if it dies, and a job\n"
+          "that runs out of memory can take it and the other jobs with it.\n"
+          "To fix it, have an admin run `sudo loginctl enable-linger %s` (or run `python3 %s root on`),\n"
+          "then: python3 %s service"
+          % (" (cron starts it at boot)" if boot else ", and not after a reboot", user, me, me))
+    return 0
+
+
+_risks_seen = None
+
+
+def _risks():
+    """Things about how this agent runs that can cost the owner work, as short codes.
+
+    "no-service": nothing supervises the agent (see cmd_service).
+    "oomd:<unit>": systemd-oomd is told to kill whole groups at <unit>, above
+    this agent; under memory pressure, also from page cache, it ends a tmux
+    and everything in it at once, instead of the one process that grew.
+    Looked at once an hour.
+    """
+    global _risks_seen
+    if _risks_seen and time.time() - _risks_seen[1] < 3600:
+        return _risks_seen[0]
+    out = []
+    if not os.environ.get("INVOCATION_ID") and os.environ.get("XPC_SERVICE_NAME") != LAUNCHD:
+        out.append("no-service")
+    try:
+        with open("/proc/self/cgroup") as f:
+            path = f.read().strip().splitlines()[-1].split(":", 2)[2]
+    except (OSError, IndexError):
+        path = ""
+    scope = []                                    # units above the user manager are the system's
+    for unit in [p for p in path.split("/") if p.endswith((".slice", ".service", ".scope"))]:
+        got = _run(["systemctl"] + scope + ["show", unit, "-p", "ManagedOOMMemoryPressure", "-p", "ManagedOOMSwap"])
+        if "=kill" in got:
+            out.append("oomd:" + unit)
+        if unit.startswith("user@"):
+            scope = ["--user"]
+    _risks_seen = (out, time.time())
+    return out
 
 
 _scope = None
@@ -894,6 +1052,8 @@ def main(argv):
             addrs = [a for a in rest[rest.index("--try") + 1].split(",") if a]
         port = int(rest[0]) if rest and rest[0].isdigit() else 22
         return cmd_connect(argv[2], port, addrs, probe="--probe" in rest)
+    if len(argv) == 2 and argv[1] == "service":
+        return cmd_service()
     if len(argv) == 3 and argv[1] == "root" and argv[2] in ("on", "off"):
         return cmd_root(argv[2])
     if len(argv) >= 2 and argv[1] == "run":

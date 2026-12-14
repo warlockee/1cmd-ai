@@ -50,6 +50,20 @@ def _origin(request: Request) -> str:
 
 JoinedFn = Callable[[Machine], Awaitable[None]]
 
+
+def risk_text(code: str) -> str:
+    """What an agent's risk code means, in words, with the way out."""
+    if code == "no-service":
+        return ("the agent is a plain background process: nothing restarts it, and a job that runs out of "
+                "memory can take it down. Fix there: `python3 ~/.1cmd/agent.py service` (it says what an "
+                "admin has to allow first, if anything)")
+    if code.startswith("oomd:"):
+        unit = code[5:][:80]
+        return (f"systemd-oomd kills whole groups at {unit}: under memory pressure it can end a tmux and "
+                f"everything in it at once. Fix there (root): a drop-in for {unit} with "
+                "ManagedOOMMemoryPressure=auto and ManagedOOMSwap=auto, then `systemctl daemon-reload`")
+    return code[:120]
+
 JOIN_SCRIPT = r'''#!/bin/sh
 # 1cmd: enrol this machine.  Generated for one use; the token expires.
 set -eu
@@ -66,47 +80,15 @@ curl -fsSL "$HUB/agent.py" -o "$DIR/agent.py"
 python3 "$DIR/agent.py" join "$HUB" "$TOKEN"
 [ "${ONECMD_NO_SERVICE:-}" = 1 ] && exit 0
 
-PY="$(command -v python3)"
-UNIT="[Unit]
-Description=1cmd machine agent
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Environment=HOME=$HOME
-ExecStart=$PY $DIR/agent.py run
-Restart=on-failure
-KillMode=process
-OOMPolicy=continue
-RestartSec=10
-
-[Install]
-"
-if [ "$(id -u)" = 0 ] && command -v systemctl >/dev/null 2>&1; then
-  printf '%sWantedBy=multi-user.target\n' "$UNIT" > /etc/systemd/system/onecmd-agent.service
-  systemctl daemon-reload
-  systemctl enable --quiet onecmd-agent
-  systemctl restart onecmd-agent
-elif command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-  mkdir -p "$HOME/.config/systemd/user"
-  printf '%sWantedBy=default.target\n' "$UNIT" > "$HOME/.config/systemd/user/onecmd-agent.service"
-  systemctl --user daemon-reload
-  systemctl --user enable --quiet onecmd-agent
-  systemctl --user restart onecmd-agent
-  loginctl enable-linger "$(id -un)" 2>/dev/null \
-    || echo "1cmd: run 'sudo loginctl enable-linger $(id -un)' so the agent survives logout"
-else
-  nohup "$PY" "$DIR/agent.py" run >"$DIR/agent.log" 2>&1 &
-  echo "1cmd: no systemd here; agent started in the background (will not survive a reboot)"
-fi
-echo "1cmd: done. This machine now reports to the hub."
 # Admin work from the hub (installing packages, adding users) needs root here.
 # Ask once now, instead of every time later; Enter skips it.
 if [ "$(id -u)" != 0 ] && [ "${ONECMD_NO_ROOT:-}" != 1 ] && command -v sudo >/dev/null 2>&1 \
-   && ! sudo -n true 2>/dev/null && [ -r /dev/tty ]; then
+   && ! sudo -n true 2>/dev/null && [ -r /dev/tty ] && [ -t 1 ]; then
   echo "1cmd: to let the hub also do admin tasks here (sudo without a password for $(id -un)):"
   python3 "$DIR/agent.py" root on </dev/tty || true
 fi
+python3 "$DIR/agent.py" service
+echo "1cmd: done. This machine now reports to the hub."
 '''
 
 BLOCKED_SCRIPT = ("#!/bin/sh\necho '1cmd: too many wrong join codes from here. "
@@ -236,6 +218,7 @@ def create_app(registry: Registry, public_url: str,
                      "labels": list(m.labels), "metrics": m.metrics, "exec_ok": m.exec_ok,
                      "user": m.inventory.get("user") or "",
                      "root": "root" if m.inventory.get("user") == "root" else (m.inventory.get("root") or ""),
+                     "risks": [risk_text(r) for r in m.inventory.get("risks") or [] if isinstance(r, str)][:8],
                      "agent_current": bool(m.metrics) and m.metrics.get("agent_sha") == agent_sha[:12]}
                     for m in registry.list()]
         from onecmd.hub.checks import CHECKS

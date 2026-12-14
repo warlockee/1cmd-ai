@@ -317,6 +317,7 @@ function machine(m,updateCmd){const el=$("article","m"+(m.online?"":" off")),row
   who.append($("div","hw",hw(m.inventory||{})),tags(m));
   const u=m.metrics;row.append(who);
   if(!u){const n=$("div","note");n.style.gridColumn="2 / -1";n.append(document.createTextNode("No live usage yet. Update its agent once: "),$("code",null,updateCmd));row.append(n);el.append(row);if(open.has("ops:"+m.name))el.append(ops(m));return el}
+  (m.risks||[]).forEach(r=>who.append($("div","note","Risk: "+r)));
   if(m.online&&!m.agent_current)who.append($("div","note","agent update pending"));
   const g=gpus(m,u);
   if((u.gpus||[]).length){const b=$("button","more",open.has(m.name)?"Hide each GPU":"Show each GPU");b.setAttribute("aria-expanded",String(open.has(m.name)));

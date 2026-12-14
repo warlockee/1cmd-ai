@@ -42,6 +42,7 @@ def snapshot(reg: Registry) -> list[dict[str, Any]]:
             "user": inv.get("user") or "", "labels": list(m.labels),
             # "root": the agent is root; "sudo": sudo needs no password; "": neither
             "root": "root" if inv.get("user") == "root" else (inv.get("root") or ""),
+            "risks": [r for r in inv.get("risks") or [] if isinstance(r, str)][:8],
             "seen_s_ago": max(0, round(now - m.last_seen)),
             "cpus": inv.get("cpus"), "cpu_pct": mt.get("cpu"),
             "mem_free_gb": _gb(mem_t - mem_u) if isinstance(mem_t, (int, float)) and isinstance(mem_u, (int, float)) else None,

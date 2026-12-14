@@ -701,6 +701,21 @@ class Hub:
             out.append(f"{m.name} is back online." if online else
                        f"{m.name} went offline (no check-in for {_fmt_duration(now - m.last_seen)}).")
         out += self.machine_disk_notices()
+        out += self.machine_risk_notices()
+        return out
+
+    def machine_risk_notices(self) -> list[str]:
+        """Once per machine and risk: what its agent says can go wrong there, and the way out."""
+        from onecmd.hub.web import risk_text
+        out: list[str] = []
+        for m in self._registry.list():
+            risks = sorted(r for r in (m.inventory or {}).get("risks") or [] if isinstance(r, str))[:8]
+            key = f"risks_told.{m.id}"
+            if ",".join(risks) == (self._store.get(key) or ""):
+                continue
+            new = [r for r in risks if r not in (self._store.get(key) or "").split(",")]
+            self._store.set(key, ",".join(risks))
+            out += [f"{m.name}: {risk_text(r)}." for r in new]
         return out
 
     def machine_disk_notices(self) -> list[str]:
