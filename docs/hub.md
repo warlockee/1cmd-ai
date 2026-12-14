@@ -192,6 +192,19 @@ way, and only in that direction. `user@` picks another account on `<to>` (needs
 root there, see below). `1cmd links` lists them; `1cmd unlink <from> <to>`
 removes the key and the block again.
 
+### What a restart or an out-of-memory kill takes with it
+
+Nothing but the process concerned. A command sent to a machine (`.run`,
+`1cmd exec`, the dashboard) starts in a systemd scope of its own where
+`systemd-run` works, so it is not part of the agent's service: it outlives a
+restart or update of the agent, and when one process runs out of memory the
+kernel ends that process only, not a tmux or the other jobs beside it. The
+agent's and the hub's own units carry `KillMode=process` and
+`OOMPolicy=continue` for the same reason (systemd's defaults stop the whole
+unit and kill its whole cgroup); an agent from before 0.11 adds the two lines
+to its unit when it updates. Machine-wide policy above that, such as
+systemd-oomd on `user.slice`, is the machine owner's and is not touched.
+
 ### Root on a machine
 
 The agent does what its user can do. `1cmd ls` shows that user, as `root`,

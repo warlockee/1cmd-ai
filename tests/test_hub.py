@@ -2181,3 +2181,40 @@ def test_guide_update_is_reported_once(tmp_path):
     (folder / "CLAUDE.md").write_text(fleetkey.SESSION_GUIDE + "old\n")
     assert fleetkey.write_session_guide(str(folder)) is True
     assert fleetkey.write_session_guide(str(folder)) is False
+
+
+def test_agent_service_never_takes_its_jobs_down_with_it(tmp_path, monkeypatch):
+    """One job out of memory, or an agent restart, must not end the other jobs or a tmux."""
+    from onecmd.hub.web import JOIN_SCRIPT
+    assert "KillMode=process\nOOMPolicy=continue\n" in JOIN_SCRIPT
+    hub_unit = open(os.path.join(os.path.dirname(AGENT_FILE), "..", "..", "install-hub.sh")).read()
+    assert "KillMode=process\nOOMPolicy=continue\n" in hub_unit
+    agent = _load_agent("agent_unit_test")
+    unit = tmp_path / "onecmd-agent.service"
+    old = "[Unit]\nDescription=1cmd machine agent\n\n[Service]\nEnvironment=HOME=/root\nKillMode=control-group\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+    unit.write_text(old)
+    assert agent._protect_unit(str(unit), reload=False) is True
+    text = unit.read_text()
+    assert "[Service]\nKillMode=process\nOOMPolicy=continue\nEnvironment=HOME=/root\nRestart=on-failure\n" in text
+    assert "control-group" not in text and text.endswith("WantedBy=default.target\n")
+    assert agent._protect_unit(str(unit), reload=False) is False and unit.read_text() == text
+    assert agent._protect_unit(str(tmp_path / "none.service"), reload=False) is False
+
+    # Jobs start in a scope of their own where systemd-run works, plainly where it does not.
+    tried = []
+
+    class R:
+        def __init__(self, code):
+            self.returncode = code
+    monkeypatch.setattr(agent.shutil, "which", lambda n: "/usr/bin/" + n)
+    monkeypatch.setattr(agent.os, "getuid", lambda: 1000)
+    monkeypatch.setattr(agent.subprocess, "run", lambda a, **k: tried.append(a) or R(0 if "-p" not in a else 1))
+    assert agent._scope_prefix() == ["systemd-run", "--scope", "--quiet", "--user", "--collect"]
+    assert len(tried) == 2 and agent._scope_prefix() and len(tried) == 2          # asked once
+    agent._scope = None
+    monkeypatch.setattr(agent.subprocess, "run", lambda a, **k: R(1))
+    assert agent._scope_prefix() == []
+    agent._scope = None
+    monkeypatch.undo()
+    code, out, _ = agent.run_command("echo works", 20)                            # whatever this host has
+    assert code == 0 and out.strip() == "works"

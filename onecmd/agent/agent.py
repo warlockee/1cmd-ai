@@ -40,7 +40,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.10"
+VERSION = "0.11"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -408,6 +408,77 @@ def cmd_root(flag):
     return 0
 
 
+UNIT_WANTS = ("KillMode=process", "OOMPolicy=continue")
+
+
+def _unit_path():
+    if os.getuid() == 0:
+        return "/etc/systemd/system/onecmd-agent.service"
+    return os.path.join(_login_env()["HOME"], ".config", "systemd", "user", "onecmd-agent.service")
+
+
+def _protect_unit(path=None, reload=True):
+    """Make sure this agent's own service never takes what it started down with it.
+
+    systemd's defaults for a service are "one process of it was OOM-killed:
+    stop the whole unit" and "the unit stops: kill everything in its cgroup",
+    so one job running out of memory, or a restart of the agent, would end
+    every other job and any tmux started through it.  Units written before
+    0.11 lack the two lines; add them here.  True when the file was changed.
+    """
+    if path is None:
+        if not os.environ.get("INVOCATION_ID"):       # not started by systemd
+            return False
+        path = _unit_path()
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+    if "[Service]" not in lines or all(w in lines for w in UNIT_WANTS):
+        return False
+    keys = tuple(w.split("=")[0] + "=" for w in UNIT_WANTS)
+    lines = [l for l in lines if not l.strip().startswith(keys)]
+    at = lines.index("[Service]") + 1
+    lines[at:at] = list(UNIT_WANTS)
+    try:
+        tmp = path + ".new"
+        with open(tmp, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        return False
+    if reload:
+        _run(["systemctl"] + ([] if os.getuid() == 0 else ["--user"]) + ["daemon-reload"], timeout=30)
+    return True
+
+
+_scope = None
+
+
+def _scope_prefix():
+    """How to start a job in a systemd scope of its own, or [] where that does not work.
+
+    In its own scope a job is outside the agent's service: it outlives a stop
+    or restart of the agent, and a process of it running out of memory costs
+    that process only (OOMPolicy=continue), not the tmux or the agent beside it.
+    """
+    global _scope
+    if _scope is None:
+        _scope = []
+        if shutil.which("systemd-run"):
+            base = ["systemd-run", "--scope", "--quiet"] + ([] if os.getuid() == 0 else ["--user"])
+            for extra in (["--collect", "-p", "OOMPolicy=continue"], ["--collect"], []):
+                try:
+                    if subprocess.run(base + extra + ["true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, timeout=15).returncode == 0:
+                        _scope = base + extra
+                        break
+                except (OSError, subprocess.SubprocessError):
+                    break
+    return _scope
+
+
 def run_command(cmd, timeout):
     """Run *cmd* with the shell.  Returns (exit code, combined output tail, seconds)."""
     if os.path.exists(NO_EXEC):
@@ -416,7 +487,7 @@ def run_command(cmd, timeout):
     env = _login_env()
     env["PATH"] = env.get("PATH", "") + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     try:
-        proc = subprocess.Popen(["/bin/sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        proc = subprocess.Popen(_scope_prefix() + ["/bin/sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, cwd=env["HOME"], env=env,
                                 start_new_session=True)
     except OSError as e:
@@ -782,6 +853,7 @@ def cmd_run(once=False):
     interval, backoff = 30, 5
     last_inv, last_inv_at = None, 0.0
     if not once:
+        _protect_unit()
         threading.Thread(target=_job_loop, args=(st, auth), daemon=True).start()
     while True:
         usage = metrics()

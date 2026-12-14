@@ -130,7 +130,10 @@ Wants=network-online.target
 ExecStart=$HUB run
 Restart=always
 RestartSec=10
+# Sessions run in this unit's cgroup: a restart must not kill them (KillMode),
+# and one process of theirs running out of memory must not stop them all (OOMPolicy).
 KillMode=process
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target

@@ -76,6 +76,8 @@ Wants=network-online.target
 Environment=HOME=$HOME
 ExecStart=$PY $DIR/agent.py run
 Restart=on-failure
+KillMode=process
+OOMPolicy=continue
 RestartSec=10
 
 [Install]
