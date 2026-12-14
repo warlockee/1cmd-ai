@@ -2268,3 +2268,21 @@ def test_owner_hears_of_a_risk_once(tmp_path):
     assert hub.machine_risk_notices() == [] and store.get(f"risks_told.{m.id}") == ""
     from onecmd.hub import pool
     assert pool.snapshot(reg)[0]["risks"] == []
+
+
+def test_hub_pins_the_host_keys_the_machine_reports(tmp_path):
+    """A machine reinstalled and joined again has new host keys; the hub must not refuse it."""
+    from onecmd.hub import fleetkey
+    assert "HOSTKEY" in fleetkey.install_command("ssh-ed25519 AAAA x") and fleetkey.install_command("k").endswith("exit $rc")
+    kh = tmp_path / ".ssh" / "known_hosts_1cmd"
+    assert fleetkey.pin_host_keys("box", "ok /root/.ssh/authorized_keys\n", home=tmp_path) == 0 and not kh.exists()
+    out = "ok f\nHOSTKEY ssh-ed25519 AAAAold\nHOSTKEY ssh-rsa AAAArsa\nHOSTKEY broken\n"
+    assert fleetkey.pin_host_keys("box", out, home=tmp_path) == 2
+    with open(kh, "a") as f:
+        f.write("m-other ssh-ed25519 AAAAother\n")
+    assert fleetkey.pin_host_keys("box", "HOSTKEY ssh-ed25519 AAAAnew\n", home=tmp_path) == 1
+    lines = kh.read_text().splitlines()
+    assert sorted(lines) == ["m-box ssh-ed25519 AAAAnew", "m-other ssh-ed25519 AAAAother"]
+    assert not (tmp_path / ".ssh" / "known_hosts_1cmd.old").exists()
+    fleetkey.unpin_host_keys("box", home=tmp_path)
+    assert kh.read_text().splitlines() == ["m-other ssh-ed25519 AAAAother"]

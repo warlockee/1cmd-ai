@@ -73,7 +73,48 @@ def install_command(pubkey: str) -> str:
     q = shlex.quote(pubkey)
     return ('umask 077; h=${HOME:-$(eval echo ~"$(id -un)")}; f="$h/.ssh/authorized_keys"; '
             'mkdir -p "$h/.ssh" && touch "$f" && '
-            f'(grep -qF {shlex.quote(KEY_COMMENT)} "$f" || echo {q} >> "$f") && echo "ok $f"')
+            f'(grep -qF {shlex.quote(KEY_COMMENT)} "$f" || echo {q} >> "$f") && echo "ok $f"; rc=$?; '
+            # The machine's own ssh host keys, for the hub to pin (see pin_host_keys).
+            'for k in /etc/ssh/ssh_host_*_key.pub; do [ -r "$k" ] && echo "HOSTKEY $(cut -d" " -f1,2 "$k")"; done; '
+            'exit $rc')
+
+
+def pin_host_keys(name: str, output: str, home: Path | None = None) -> int:
+    """Make the hub's known hosts say what the machine itself says its host keys are.
+
+    They come through the agent, which the owner enrolled, so nothing has to
+    be trusted on first use, and a machine that was reinstalled and joined
+    again (new host keys, same name) is not refused as an impostor.  Returns
+    how many keys were pinned; with none reported, the file is left alone.
+    """
+    keys = [l[8:].strip() for l in output.splitlines() if l.startswith("HOSTKEY ") and len(l.split()) == 3]
+    if not keys:
+        return 0
+    ssh = (home or Path.home()) / ".ssh"
+    path = ssh / "known_hosts_1cmd"
+    host = f"m-{name}"
+    try:
+        ssh.mkdir(mode=0o700, exist_ok=True)
+        if path.exists():                  # also removes hashed entries, which cannot be matched by eye
+            subprocess.run(["ssh-keygen", "-R", host, "-f", str(path)], capture_output=True, timeout=20)
+            Path(str(path) + ".old").unlink(missing_ok=True)
+        with open(path, "a") as f:
+            f.write("".join(f"{host} {k}\n" for k in keys))
+        os.chmod(path, 0o600)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("could not pin the host keys of %s: %s", name, exc)
+        return 0
+    return len(keys)
+
+
+def unpin_host_keys(name: str, home: Path | None = None) -> None:
+    path = (home or Path.home()) / ".ssh" / "known_hosts_1cmd"
+    try:
+        if path.exists():
+            subprocess.run(["ssh-keygen", "-R", f"m-{name}", "-f", str(path)], capture_output=True, timeout=20)
+            Path(str(path) + ".old").unlink(missing_ok=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 # Why `ssh` to a machine fails, found through its agent (needs no ssh).

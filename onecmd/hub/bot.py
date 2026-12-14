@@ -511,6 +511,9 @@ class Hub:
         if not self._registry.forget(name):
             return False
         self._was_online.pop(name, None)
+        if self._verify_ssh:                    # a later machine of that name is another machine
+            from onecmd.hub.fleetkey import unpin_host_keys
+            unpin_host_keys(name)
         if mid and self._broker is not None:
             self._broker.drop_machine(mid)
         return True
@@ -645,6 +648,8 @@ class Hub:
             return
         if r.exit != 0:
             log.warning("ssh key install on %s: exit %s %s", name, r.exit, (r.error or r.output)[-200:])
+        from onecmd.hub.fleetkey import pin_host_keys
+        await asyncio.to_thread(pin_host_keys, name, r.output or "")
         for _ in range(2):                 # sshd may still be reading the new key
             if await self._ssh_works(name, user):
                 return
