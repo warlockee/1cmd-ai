@@ -42,7 +42,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.13"
+VERSION = "0.14"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -541,7 +541,9 @@ def cmd_service():
             if _sh(["systemctl", "--user", "daemon-reload"]) and _sh(["systemctl", "--user", "enable", "onecmd-agent"]) \
                     and _sh(["systemctl", "--user", "restart", "onecmd-agent"]):
                 print("1cmd: the agent runs as a user service")
-                if not (_sh(["loginctl", "enable-linger", user]) or _sh(["sudo", "-n", "loginctl", "enable-linger", user])):
+                if not ("Linger=yes" in _run(["loginctl", "show-user", user, "-p", "Linger"])
+                        or _sh(["loginctl", "enable-linger", user])
+                        or _sh(["sudo", "-n", "loginctl", "enable-linger", user])):
                     print("1cmd: it stops when you log out, until an admin runs: sudo loginctl enable-linger %s" % user)
                 return 0
         elif _sh(["sudo", "-n", "true"]):               # no user session to hold it: a system service as this user

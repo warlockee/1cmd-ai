@@ -625,7 +625,8 @@ class Hub:
         fut.add_done_callback(done)
         return True
 
-    async def _ssh_works(self, name: str, user: str) -> bool:
+    async def _ssh_error(self, name: str, user: str) -> str | None:
+        """None when `ssh` to the machine works; otherwise what ssh itself said."""
         import sys
         from pathlib import Path
         cli = str(Path(sys.executable).parent / "1cmd")
@@ -634,10 +635,16 @@ class Hub:
             proc = await asyncio.create_subprocess_exec(
                 "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=25", "-o", f"ProxyCommand={cli} connect %n",
                 dest, "true", stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-            return await asyncio.wait_for(proc.wait(), 60) == 0
-        except (OSError, asyncio.TimeoutError):
-            return False
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            _, err = await asyncio.wait_for(proc.communicate(), 60)
+        except (OSError, asyncio.TimeoutError) as exc:
+            return f"no answer ({type(exc).__name__})"
+        if proc.returncode == 0:
+            return None
+        lines = [l.strip() for l in err.decode("utf-8", "replace").splitlines() if l.strip()]
+        # ssh's own last word is often "Connection closed"; what the server said is the line before.
+        said = [l for l in lines if not l.startswith(("Connection closed", "kex_exchange", "@", "**"))]
+        return (said or lines or ["it failed without a message"])[-1][:240]
 
     async def _check_ssh(self, name: str, user: str, fut) -> None:
         """After installing the hub's key: does `1cmd ssh` work?  If not, find out why and say so."""
@@ -650,8 +657,10 @@ class Hub:
             log.warning("ssh key install on %s: exit %s %s", name, r.exit, (r.error or r.output)[-200:])
         from onecmd.hub.fleetkey import pin_host_keys
         await asyncio.to_thread(pin_host_keys, name, r.output or "")
+        said = ""
         for _ in range(2):                 # sshd may still be reading the new key
-            if await self._ssh_works(name, user):
+            said = await self._ssh_error(name, user)
+            if said is None:
                 return
             await asyncio.sleep(5)
         m = next((m for m in self._registry.list() if m.name == name), None)
@@ -662,8 +671,8 @@ class Hub:
                 why = diagnosis(d.output) if d.exit == 0 else (d.error or d.output or why)[-200:]
             except asyncio.TimeoutError:
                 pass
-        log.warning("ssh to %s through the hub fails: %s", name, why)
-        await self.tell_owner(f"{name}: ssh through the hub does not work yet: {why}. "
+        log.warning("ssh to %s through the hub fails: %s; ssh said: %s", name, why, said)
+        await self.tell_owner(f"{name}: ssh through the hub does not work yet: {why}. ssh said: {said}\n"
                               f"Commands still work (.run, the dashboard, 1cmd exec on the hub), "
                               f"so a session on the hub can fix this itself. "
                               f"When it is fixed, .exec {name} on checks again.")
