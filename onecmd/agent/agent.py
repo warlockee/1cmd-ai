@@ -42,7 +42,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.12"
+VERSION = "0.13"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -407,6 +407,9 @@ def cmd_root(flag):
             f.write(str(time.time()))
     except OSError:
         pass
+    if flag == "on" and shutil.which("loginctl"):      # a user service must outlive the login it came from
+        subprocess.run(["sudo", "-n", "loginctl", "enable-linger", user], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print("1cmd: done; %s. Undo: python3 %s root %s" % (what, _self_path(), "off" if flag == "on" else "on"))
     return 0
 
@@ -584,6 +587,7 @@ def _risks():
     """Things about how this agent runs that can cost the owner work, as short codes.
 
     "no-service": nothing supervises the agent (see cmd_service).
+    "no-linger": a user service whose user is not lingering ends at logout.
     "oomd:<unit>": systemd-oomd is told to kill whole groups at <unit>, above
     this agent; under memory pressure, also from page cache, it ends a tmux
     and everything in it at once, instead of the one process that grew.
@@ -600,6 +604,9 @@ def _risks():
             path = f.read().strip().splitlines()[-1].split(":", 2)[2]
     except (OSError, IndexError):
         path = ""
+    if os.getuid() != 0 and "/user@" in path and \
+            "Linger=no" in _run(["loginctl", "show-user", _login_env().get("USER", ""), "-p", "Linger"]):
+        out.append("no-linger")
     scope = []                                    # units above the user manager are the system's
     for unit in [p for p in path.split("/") if p.endswith((".slice", ".service", ".scope"))]:
         got = _run(["systemctl"] + scope + ["show", unit, "-p", "ManagedOOMMemoryPressure", "-p", "ManagedOOMSwap"])

@@ -2230,6 +2230,8 @@ def test_agent_names_what_can_go_wrong_where_it_runs(tmp_path, monkeypatch):
     asked = []
 
     def show(cmd, timeout=10):
+        if cmd[0] == "loginctl":
+            return "Linger=no\n"
         asked.append(cmd)
         return "ManagedOOMMemoryPressure=kill\nManagedOOMSwap=auto\n" if "user.slice" in cmd else "ManagedOOMMemoryPressure=auto\n"
     monkeypatch.setattr(agent, "_run", show)
@@ -2237,7 +2239,7 @@ def test_agent_names_what_can_go_wrong_where_it_runs(tmp_path, monkeypatch):
     cg.write_text("0::/user.slice/user-1000.slice/user@1000.service/app.slice/onecmd-agent.service\n")
     real_open = open
     monkeypatch.setattr("builtins.open", lambda p, *a, **k: real_open(str(cg) if p == "/proc/self/cgroup" else p, *a, **k))
-    assert agent._risks() == ["no-service", "oomd:user.slice"]
+    assert agent._risks() == ["no-service", "no-linger", "oomd:user.slice"]
     # Every level above the agent is looked at, the system's with systemctl, the user's own with --user.
     units = [(c[-5], "--user" in c) for c in asked]
     assert units == [("user.slice", False), ("user-1000.slice", False), ("user@1000.service", False),
@@ -2251,7 +2253,7 @@ def test_agent_names_what_can_go_wrong_where_it_runs(tmp_path, monkeypatch):
 
 def test_owner_hears_of_a_risk_once(tmp_path):
     from onecmd.hub.web import risk_text
-    assert "agent.py service" in risk_text("no-service")
+    assert "agent.py service" in risk_text("no-service") and "enable-linger" in risk_text("no-linger")
     assert "user.slice" in risk_text("oomd:user.slice") and "ManagedOOMMemoryPressure=auto" in risk_text("oomd:user.slice")
     hub, store = _hub(tmp_path, owner_id=1)
     reg = Registry(str(tmp_path / "m.sqlite"))

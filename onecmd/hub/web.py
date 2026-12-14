@@ -62,6 +62,10 @@ def risk_text(code: str) -> str:
         return (f"systemd-oomd kills whole groups at {unit}: under memory pressure it can end a tmux and "
                 f"everything in it at once. Fix there (root): a drop-in for {unit} with "
                 "ManagedOOMMemoryPressure=auto and ManagedOOMSwap=auto, then `systemctl daemon-reload`")
+    if code == "no-linger":
+        return ("the agent is a user service without lingering: it stops when that user's last login ends. "
+                "Fix there: `sudo loginctl enable-linger <user>`, or `python3 ~/.1cmd/agent.py root on` "
+                "(which also does it)")
     return code[:120]
 
 JOIN_SCRIPT = r'''#!/bin/sh
@@ -83,7 +87,7 @@ python3 "$DIR/agent.py" join "$HUB" "$TOKEN"
 # Admin work from the hub (installing packages, adding users) needs root here.
 # Ask once now, instead of every time later; Enter skips it.
 if [ "$(id -u)" != 0 ] && [ "${ONECMD_NO_ROOT:-}" != 1 ] && command -v sudo >/dev/null 2>&1 \
-   && ! sudo -n true 2>/dev/null && [ -r /dev/tty ] && [ -t 1 ]; then
+   && ! sudo -n true 2>/dev/null && [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
   echo "1cmd: to let the hub also do admin tasks here (sudo without a password for $(id -un)):"
   python3 "$DIR/agent.py" root on </dev/tty || true
 fi
