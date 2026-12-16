@@ -132,13 +132,16 @@ JOIN_PS = r'''# 1cmd: enrol this Windows machine.  Generated for one use; the to
     $Zip = Join-Path $Dir 'python.zip'
     Write-Host '1cmd: getting Python for the agent (11 MB) ...'
     Invoke-WebRequest -UseBasicParsing "https://www.python.org/ftp/python/__PYVER__/python-__PYVER__-embed-$Arch.zip" -OutFile $Zip
-    if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne $Sums[$Arch]) {
+    # (.NET itself here: the cmdlets for this are missing in some PowerShell setups)
+    $Sum = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($Zip))) -replace '-', ''
+    if ($Sum -ne $Sums[$Arch]) {
       Remove-Item $Zip
       throw '1cmd: the Python download does not match its checksum; nothing was installed'
     }
     $Tmp = Join-Path $Dir 'python.new'
     if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
-    Expand-Archive -Path $Zip -DestinationPath $Tmp -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($Zip, $Tmp)
     Remove-Item $Zip
     if (Test-Path (Join-Path $Dir 'python')) { Remove-Item -Recurse -Force (Join-Path $Dir 'python') }
     Rename-Item $Tmp 'python'

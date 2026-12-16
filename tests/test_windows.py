@@ -155,6 +155,7 @@ def test_join_run_restart_update_ssh(tmp_path):
     # The real profile, not the test sandbox: the scheduled task runs outside this process.
     home = os.environ["HOMEDRIVE"] + os.environ["HOMEPATH"]
     env = dict(os.environ, USERPROFILE=home, HOME=home)
+    env.pop("PSModulePath", None)          # as in a PowerShell window, not one started from PowerShell 7
     base = Path(home) / ".1cmd"
 
     def show(title, text):

@@ -2309,7 +2309,7 @@ async def test_join_link_answers_powershell_with_powershell(live_hub):
     sh = await asyncio.to_thread(get, link, "curl/8.5.0")
     assert sh.startswith("#!/bin/sh") and "python3" in sh
     assert not ps.startswith("#!") and f"$Hub = '{url}'" in ps and "$Token = '" + link.rsplit("/", 1)[1] + "'" in ps
-    assert "__" not in ps and "python-3.12.10-embed-$Arch.zip" in ps and "Get-FileHash" in ps
+    assert "__" not in ps and "python-3.12.10-embed-$Arch.zip" in ps and "SHA256" in ps
     assert ps.index("$Agent join") < ps.index("$Agent service")
     bad = await asyncio.to_thread(get, url + "/j/" + "x" * 24, "WindowsPowerShell/5.1")
     assert bad.startswith("Write-Host") and "expired" in bad
