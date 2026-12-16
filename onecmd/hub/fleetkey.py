@@ -206,7 +206,7 @@ if (-not $svc -or $svc.Status -ne 'Running') {
     if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
     Move-Item (Join-Path $tmp "OpenSSH-$arch") $dest
     Remove-Item -Recurse -Force $tmp, $zip
-    & (Join-Path $dest 'install-sshd.ps1') | Out-Null
+    & (Join-Path $dest 'install-sshd.ps1') *> $null
     if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { 'WIN_SSHD_INSTALL_FAILED service'; exit 5 }
   }
   Start-Service sshd                      # the first start writes the config and the host keys
