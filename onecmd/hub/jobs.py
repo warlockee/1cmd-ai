@@ -18,6 +18,7 @@ from typing import Any, Callable
 DEFAULT_TIMEOUT = 60
 MAX_TIMEOUT = 600
 MAX_CMD = 4000
+MAX_LOCAL = 16000             # from the hub host itself (1cmd exec, link): its scripts are longer than a chat line
 MAX_OUTPUT = 16000            # characters of output kept per job (the tail)
 LISTENING_WITHIN = 75.0       # an agent that polled this recently is reachable
 MAX_QUEUED = 20               # per machine

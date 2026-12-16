@@ -2017,6 +2017,12 @@ async def test_exec_without_ssh_and_machine_to_machine_relay(live_hub, tmp_path,
         assert r["exit"] == 3 and r["output"].strip() == f"hi from {tmp_path / 'a'}"
         r = await asyncio.to_thread(cli.agent_exec, "nope", "true", 5)
         assert r["exit"] is None and "no machine named" in r["error"]
+        # What link sends is longer than a chat line (a Windows machine's host keys alone are 1 kB).
+        long = "x=" + "a" * 9000 + "; echo ${#x}"
+        r = await asyncio.to_thread(cli.agent_exec, ma.name, long, 20)
+        assert r["exit"] == 0 and r["output"].strip() == "9000", r
+        r = await asyncio.to_thread(cli.agent_exec, ma.name, "true " + "a" * 16000, 20)
+        assert r["exit"] is None and "16000 characters" in r["error"]
 
         def connect(payload):
             p = subprocess.run([sys.executable, str(tmp_path / "a" / ".1cmd" / "agent.py"), "connect",
@@ -2393,6 +2399,12 @@ def test_link_scripts_run_with_any_python(tmp_path):
     assert '"' not in loader and "$" not in loader and "`" not in loader
     for script in (peerlink.CONFIGURE, peerlink.UNCONFIGURE, peerlink.WIN_KEY):
         compile(script, "s", "exec")
+    # With the three host keys of a Windows machine it still fits what the hub host may send.
+    from onecmd.hub import jobs
+    args = json.dumps({"dst": "m" * 40, "user": "u" * 30, "addrs": ["192.168.100.100"] * 5,
+                       "hostkeys": ["ssh-rsa " + "A" * 560, "ecdsa-sha2-nistp256 " + "A" * 140, "ssh-ed25519 " + "A" * 68]})
+    for win in (False, True):
+        assert len(peerlink._py(peerlink.CONFIGURE, args, win=win)) < jobs.MAX_LOCAL * 0.6
 
 
 def test_agent_windows_pieces_load_everywhere():

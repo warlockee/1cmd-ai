@@ -261,11 +261,12 @@ def test_join_run_restart_update_ssh(tmp_path):
     assert "ListenAddress 127.0.0.1" in cfg and "Automatic" in cfg
 
     # 6b. Machine to machine: link (here from the machine to itself, through the hub's relay).
-    from onecmd.hub import peerlink, pool
+    from onecmd.hub import jobs, peerlink, pool
     end = dict(next(x for x in pool.snapshot(reg) if x["name"] == m.name), origin="")
     end["login"] = end["user"]
 
     def agent_run(name, cmd, timeout):
+        assert len(cmd) <= jobs.MAX_LOCAL, len(cmd)        # what `1cmd link` on the hub may send
         res = broker.submit(m.id, cmd, timeout).result(timeout + 60)
         return {"exit": res.exit, "output": res.output, "error": res.error}
     ok, msg = peerlink.link(end, end, reg, agent_run)

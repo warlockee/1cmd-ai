@@ -24,7 +24,7 @@ async def _exec(reader, writer, registry, broker, name: str, timeout: int) -> No
     from onecmd.hub import jobs
     async def until_eof() -> bytes:
         data = b""
-        while len(data) <= jobs.MAX_CMD * 4:
+        while len(data) <= jobs.MAX_LOCAL * 4:
             chunk = await reader.read(65536)
             if not chunk:
                 break
@@ -38,8 +38,8 @@ async def _exec(reader, writer, registry, broker, name: str, timeout: int) -> No
     out = {"exit": None, "output": "", "seconds": 0.0, "error": ""}
     if broker is None:
         out["error"] = "remote commands are not enabled on this hub"
-    elif not cmd.strip() or len(cmd) > jobs.MAX_CMD:
-        out["error"] = f"the command must be 1 to {jobs.MAX_CMD} characters"
+    elif not cmd.strip() or len(cmd) > jobs.MAX_LOCAL:
+        out["error"] = f"the command must be 1 to {jobs.MAX_LOCAL} characters"
     elif machine is None:
         out["error"] = f"no machine named {name!r}"
     elif not machine.exec_ok:
