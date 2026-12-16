@@ -2407,3 +2407,27 @@ def test_agent_windows_pieces_load_everywhere():
     assert root.find(".//t:UserId", ns).text == "S-1-5-21-1-2-3-1001"
     assert agent.inventory()["shell"] == "sh"
     assert agent.PS_TAIL.strip().endswith("exit 0")
+
+
+async def test_a_job_is_not_handed_to_a_poll_whose_agent_is_gone(live_hub):
+    import asyncio
+    import urllib.request
+    hub, conn, reg, url = live_hub
+    m, secret = reg.join(reg.new_token(), {"hostname": "box", "cpus": 2, "mem_mb": 2048})
+    auth = f"{m.id}.{secret}"
+    host, port = url.split("//")[1].split(":")
+    dead = socket.create_connection((host, int(port)))
+    dead.sendall((f"POST /api/poll HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {auth}\r\n"
+                  "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").encode())
+    await asyncio.sleep(0.5)
+    dead.close()                                   # the agent died with its poll open
+    await asyncio.sleep(0.5)
+    fut = hub._broker.submit(m.id, "echo hi", 30)
+
+    def poll():
+        req = urllib.request.Request(url + "/api/poll", data=b"{}", method="POST",
+                                     headers={"Authorization": "Bearer " + auth, "Content-Type": "application/json"})
+        return json.loads(urllib.request.urlopen(req, timeout=20).read())
+    await asyncio.sleep(2.5)                       # longer than the dead poll would have been held
+    got = await asyncio.to_thread(poll)
+    assert got["job"] and got["job"]["cmd"] == "echo hi" and not fut.done()

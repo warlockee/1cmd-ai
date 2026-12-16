@@ -581,12 +581,16 @@ def create_app(registry: Registry, public_url: str,
         return mid
 
     @app.post("/api/poll")
-    async def poll(authorization: str = Header(default="")) -> dict[str, Any]:
+    async def poll(request: Request, authorization: str = Header(default="")) -> dict[str, Any]:
         mid = _machine(authorization)
         if broker is None:
             raise HTTPException(404, "remote commands are not enabled on this hub")
         deadline = asyncio.get_running_loop().time() + poll_hold
         while True:
+            # An agent that restarted (an update, a crash) leaves its old poll
+            # open here for a while.  A job handed to that one would be lost.
+            if await request.is_disconnected():
+                return {"job": None}
             # Checked on every pass: turning a machine off stops jobs already queued for it.
             allowed = registry.may_exec(mid)
             job = broker.take(mid) if allowed else None
