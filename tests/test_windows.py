@@ -179,7 +179,8 @@ def test_join_run_restart_update_ssh(tmp_path):
     assert "no-task" not in m.inventory["risks"] and "login-only" not in m.inventory["risks"]
     task = subprocess.run(["schtasks", "/Query", "/TN", "1cmd agent", "/XML"], capture_output=True, text=True)
     show("task", task.stdout[-1500:] + task.stderr)
-    assert "<BootTrigger>" in task.stdout and "S4U" in task.stdout and "supervise boot" in task.stdout
+    for part in ("<BootTrigger>", "<LogonType>S4U</LogonType>", "supervise boot", "<Priority>4</Priority>"):
+        assert part in task.stdout, part
 
     def run(cmd, timeout=60):
         res = broker.submit(m.id, cmd, timeout).result(timeout + 60)
