@@ -217,6 +217,14 @@ def test_join_run_restart_update_ssh(tmp_path):
     show("agent.log", (base / "agent.log").read_text(errors="replace")[-2000:])
 
     # 6. ssh from the hub: the hub's key, Windows' own ssh server, through the agent.
+    # Start from a machine without a running ssh server (and without one at all, where Windows lets it be removed).
+    show("before", run("Stop-Service sshd -Force -ErrorAction SilentlyContinue; "
+                       "dism.exe /Online /Remove-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /NoRestart /Quiet; "
+                       "\"remove: $LASTEXITCODE\"; Get-Service sshd -ErrorAction SilentlyContinue | Format-List Name,Status; "
+                       "ssh -V; Get-Content $env:ProgramData\\ssh\\sshd_config -ErrorAction SilentlyContinue | "
+                       "Select-String -Pattern '^\\s*(ListenAddress|Subsystem|Match|AuthorizedKeysFile)'; "
+                       "Get-ItemProperty HKLM:\\SOFTWARE\\OpenSSH -ErrorAction SilentlyContinue | Format-List DefaultShell; exit 0",
+                       600)[1])
     key = tmp_path / "id_fleet"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", fleetkey.KEY_COMMENT, "-f", str(key)],
                    check=True)
@@ -240,13 +248,20 @@ def test_join_run_restart_update_ssh(tmp_path):
     r = subprocess.run(ssh + ["echo over-ssh"], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
     show("ssh", r.stdout + r.stderr)
     assert r.returncode == 0 and "over-ssh" in r.stdout
+    for probe in ("cmd /c exit 6", 'pwsh -NoProfile -Command "exit 6"', 'powershell -NoProfile -Command "cmd /c exit 6; exit $LASTEXITCODE"',
+                  remote_command("cmd /c exit 6", [], "powershell", ssh=True), remote_command("exit 6", [], "pwsh", ssh=True)):
+        r = subprocess.run(ssh + [probe], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        print("probe", probe[:70], "->", r.returncode, repr(r.stdout[-200:]), repr(r.stderr[-300:]), flush=True)
     # `1cmd run` over ssh: one encoded PowerShell line, with the exit code of the last command.
     r = subprocess.run(ssh + [remote_command("Write-Output $env:CUDA_VISIBLE_DEVICES; cmd /c exit 6", [0, 1],
                                              m.inventory["shell"], ssh=True)],
                        capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
     show("run over ssh", r.stdout + r.stderr)
     assert r.returncode == 6 and r.stdout.strip() == "0,1"
-    show("sshd_config", "\n".join(run("Get-Content $env:ProgramData\\ssh\\sshd_config -TotalCount 4")[1].splitlines()))
+    cfg = run("Get-Content $env:ProgramData\\ssh\\sshd_config -TotalCount 3; "
+              "(Get-ItemProperty HKLM:\\SOFTWARE\\OpenSSH).DefaultShell; (Get-Service sshd).StartType")[1]
+    show("sshd_config", cfg)
+    assert "ListenAddress 127.0.0.1" in cfg and "powershell.exe" in cfg and "Automatic" in cfg
 
     # 6b. Machine to machine: link (here from the machine to itself, through the hub's relay).
     from onecmd.hub import peerlink, pool

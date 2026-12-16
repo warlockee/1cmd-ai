@@ -647,10 +647,13 @@ def create_app(registry: Registry, public_url: str,
         if tun is None:
             raise HTTPException(404, "no such tunnel")
         tun.up_attached.set()
+        from starlette.requests import ClientDisconnect
         try:
             async for chunk in request.stream():
                 if chunk:
                     tun.to_hub.put_nowait(chunk)
+        except ClientDisconnect:              # the machine's end went away: the tunnel is over
+            pass
         finally:
             tun.close()
         return {"ok": True}
