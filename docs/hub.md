@@ -71,6 +71,43 @@ The machine only makes outbound HTTPS calls to the hub. It keeps a secret of
 its own in `~/.1cmd/agent.json`; the hub stores only a digest of it. The bot
 tells you when a machine stops checking in and when it comes back.
 
+### Windows machines
+
+Windows joins natively, with the same link. In PowerShell on the machine:
+
+    irm https://<hub>/j/<code> | iex
+
+`.join`, `.invite` and the dashboard show this line next to the `curl` one.
+What it does:
+
+- **Python.** Windows has none, so the agent gets a private copy from
+  python.org (11 MB, checked against a pinned checksum) in `~\.1cmd\python`.
+  Nothing is installed system-wide and a Python you already have is not used
+  or changed.
+- **Staying up.** The agent is kept running by a scheduled task, "1cmd agent".
+  The join asks once for administrator rights (the usual Windows prompt). With
+  them the task starts with Windows, before anyone logs in, and the agent has
+  administrator rights: that is root, and `1cmd ls` shows `name+admin`.
+  Answer No and the task starts when that user logs in, without those rights;
+  the hub then reports "login-only" and cannot install software or set up ssh.
+  To change it later: `& ~\.1cmd\python\python.exe ~\.1cmd\agent.py service`.
+- **Commands** run with PowerShell (`pwsh` 7 when installed, otherwise Windows
+  PowerShell 5.1; `1cmd ls --json` says which under "shell"), in the user's
+  home, with the exit code of the last command. A change to PATH (something
+  just installed) is seen by the next command without restarting anything.
+- **ssh.** `1cmd ssh` and scp use Windows' own OpenSSH server. If it is not
+  running, the hub installs and starts it when the agent has administrator
+  rights, and makes it listen on the machine itself only (`ListenAddress
+  127.0.0.1`): the hub reaches it through the agent, and nothing new is open
+  to the network. A server that already runs is left as it is.
+- **Sleep.** A machine that Windows puts to sleep is offline. The agent
+  reports it ("sleeps") and the hub says how to turn it off; it is not changed
+  for you.
+
+Not there yet for Windows: `1cmd link` (machine to machine), and rsync.
+A task that starts at boot without a stored password cannot use network
+shares or saved Windows credentials.
+
 ### One machine, one entry
 
 Running a join line again on a machine that is already in does not add a second

@@ -941,6 +941,8 @@ def _risks():
 
     "no-service": nothing supervises the agent (see cmd_service).
     "no-linger": a user service whose user is not lingering ends at logout.
+    "no-task", "login-only", "sleeps": the same questions on Windows (nothing
+    starts the agent; it starts at login only; the machine goes to sleep).
     "oomd:<unit>": systemd-oomd is told to kill whole groups at <unit>, above
     this agent; under memory pressure, also from page cache, it ends a tmux
     and everything in it at once, instead of the one process that grew.
@@ -1041,6 +1043,9 @@ def run_command(cmd, timeout):
         except OSError:
             pass
     text = (out or b"").decode("utf-8", "replace")
+    if WIN:                                   # PowerShell 7 colours its errors even into a pipe
+        import re
+        text = re.sub(r"\x1b\[[0-9;]*m", "", text)
     if len(text) > MAX_OUTPUT:
         text = "[... earlier output cut ...]\n" + text[-MAX_OUTPUT:]
     return code, text + note, round(time.time() - start, 2)

@@ -79,6 +79,7 @@ def test_commands_in_both_powershells(shell, monkeypatch):
     assert run("exit 3")[0] == 3
     code, out = run("Get-Item C:\\no-such-thing-1cmd")
     assert code == 1 and "no-such-thing-1cmd" in out          # errors are in the output
+    assert "\x1b" not in out                                  # without PowerShell 7's colour codes
     assert run("throw 'stop here'")[0] == 1
     assert run("Write-Output 'h\u00e9llo \u4f60\u597d'") == (0, "h\u00e9llo \u4f60\u597d")
     assert run("python -c \"print('from a program')\"; $x = 5; Write-Output $x")[1].endswith("5")
