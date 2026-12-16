@@ -71,7 +71,10 @@ def install_command(pubkey: str, shell: str = "sh") -> str:
     "~" (a directory of that name used to be created instead of ~/.ssh).
     """
     if is_windows(shell):
-        return INSTALL_WINDOWS.replace("__COMMENT__", KEY_COMMENT).replace("__KEY__", pubkey.replace("'", "''"))
+        text = INSTALL_WINDOWS.replace("__SSHVER__", OPENSSH_WIN[0])
+        for arch, digest in OPENSSH_WIN[1].items():
+            text = text.replace(f"__SUM_{arch}__", digest)
+        return text.replace("__COMMENT__", KEY_COMMENT).replace("__KEY__", pubkey.replace("'", "''"))
     q = shlex.quote(pubkey)
     return ('umask 077; h=${HOME:-$(eval echo ~"$(id -un)")}; f="$h/.ssh/authorized_keys"; '
             'mkdir -p "$h/.ssh" && touch "$f" && '
@@ -152,8 +155,8 @@ REASONS = {
     "WIN_ADMIN_NOT_ELEVATED": "its user is an administrator, and Windows takes the keys of administrators from a "
                               "file the agent cannot write without administrator rights. Fix %s" % _WIN_FIX,
     "WIN_SSHD_DOWN": "Windows' ssh server is not running there, although the agent may start it",
-    "WIN_SSHD_INSTALL_FAILED": "Windows could not install its ssh server (dism /Online /Add-Capability "
-                               "/CapabilityName:OpenSSH.Server~~~~0.0.1.0 failed; the number after it is why)",
+    "WIN_SSHD_INSTALL_FAILED": "the ssh server for Windows could not be installed there (the download from "
+                               "github.com/PowerShell/Win32-OpenSSH, or its setup script, failed)",
 }
 
 
@@ -169,28 +172,48 @@ $ssh = Join-Path $env:ProgramData 'ssh'
 $f = if ($member) { Join-Path $ssh 'administrators_authorized_keys' } else { Join-Path $env:USERPROFILE '.ssh\authorized_keys' }
 """
 
-# Windows has an ssh server of its own that is usually not installed, so the
-# hub installs it (an agent with administrator rights can).  A server the hub
-# starts listens on the machine itself only: the hub reaches it through the
-# agent, and nothing new is open to the network.  One that already runs is
-# left as it is.
+# Windows usually has no ssh server running, so the hub sets one up (an agent
+# with administrator rights can): Microsoft's OpenSSH for Windows, from its
+# release page, checked against the checksum here.  (Windows can also install
+# it as an optional feature, but that goes through Windows Update, takes
+# minutes and fails on many managed machines.)  A server the hub starts
+# listens on the machine itself only: the hub reaches it through the agent,
+# and nothing new is open to the network.  One that already runs is left as
+# it is.  To remove it later: C:\Program Files\OpenSSH\uninstall-sshd.ps1.
+OPENSSH_WIN = ("10.4.0.0p1-Preview", {"Win64": "b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957",
+                                      "Win32": "4f7218ec8f1df9217ed17fbfaf16057d7d40559a04eeae710ce234feabbd618b",
+                                      "ARM64": "d2b1928225479fec9e0c938f527fdb5ed676446cca1bbcc5af84aca1f272842e"})
+
 INSTALL_WINDOWS = r"""$ErrorActionPreference = 'Stop'
 """ + _PS_WHO + r"""$svc = Get-Service sshd -ErrorAction SilentlyContinue
 if (-not $svc -or $svc.Status -ne 'Running') {
   if (-not $admin) { 'WIN_SSHD_NEEDS_ADMIN'; exit 3 }
   if (-not $svc) {
-    dism.exe /Online /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /NoRestart /Quiet | Out-Null
-    if ($LASTEXITCODE -ne 0 -or -not (Get-Service sshd -ErrorAction SilentlyContinue)) { "WIN_SSHD_INSTALL_FAILED $LASTEXITCODE"; exit 5 }
+    $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $arch = switch ($cpu) { 'ARM64' { 'ARM64' } 'x86' { 'Win32' } default { 'Win64' } }
+    $sums = @{ Win64 = '__SUM_Win64__'; Win32 = '__SUM_Win32__'; ARM64 = '__SUM_ARM64__' }
+    $ProgressPreference = 'SilentlyContinue'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $zip = Join-Path $env:TEMP '1cmd-openssh.zip'
+    Invoke-WebRequest -UseBasicParsing "https://github.com/PowerShell/Win32-OpenSSH/releases/download/__SSHVER__/OpenSSH-$arch.zip" -OutFile $zip
+    $sum = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($zip))) -replace '-', ''
+    if ($sum -ne $sums[$arch]) { Remove-Item $zip; 'WIN_SSHD_INSTALL_FAILED checksum'; exit 5 }
+    $dest = Join-Path $env:ProgramFiles 'OpenSSH'
+    $tmp = "$dest.new"
+    if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
+    if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+    Move-Item (Join-Path $tmp "OpenSSH-$arch") $dest
+    Remove-Item -Recurse -Force $tmp, $zip
+    & (Join-Path $dest 'install-sshd.ps1') | Out-Null
+    if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { 'WIN_SSHD_INSTALL_FAILED service'; exit 5 }
   }
   Start-Service sshd                      # the first start writes the config and the host keys
   $cfg = Join-Path $ssh 'sshd_config'
   $lines = @(Get-Content $cfg)
   if (-not ($lines -match '^\s*ListenAddress\s')) {
     Set-Content -Path $cfg -Encoding ascii -Value (@('# 1cmd started this server: it listens on this machine only; the hub reaches it through the agent.', 'ListenAddress 127.0.0.1') + $lines)
-    if (-not (Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction SilentlyContinue)) {
-      New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
-      New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -PropertyType String -Force -Value (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') | Out-Null
-    }
     Restart-Service sshd
   }
   Set-Service sshd -StartupType Automatic
@@ -271,7 +294,8 @@ Write PowerShell there: `$env:NAME = "value"` not `export`, `;` not `&&` (5.1
 has no `&&`), `Get-Content`/`Select-String` not cat/grep, paths with `\\`. The
 exit code is that of the last command, as in sh. Start anything long detached
 with `Start-Process -WindowStyle Hidden` (there is no tmux or nohup). scp
-works; rsync does not. USER shows `name+admin` when the agent has
+works; rsync does not; `1cmd ssh <machine>` gives cmd.exe (type powershell
+there). USER shows `name+admin` when the agent has
 administrator rights, which is root: winget, services and the registry work
 with no prompt. Without `+admin`, ask the owner once to run, on that machine
 in PowerShell: `& ~\\.1cmd\\python\\python.exe ~\\.1cmd\\agent.py service`.

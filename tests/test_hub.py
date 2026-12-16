@@ -2329,7 +2329,7 @@ def test_windows_gets_powershell_from_the_hub():
         assert "Get-Service sshd" in fleetkey.diagnose_command(shell)
     assert fleetkey.install_command(pub).startswith("umask 077") and fleetkey.diagnose_command() == fleetkey.DIAGNOSE
     assert "administrator rights" in fleetkey.diagnosis("WIN_SSHD_NEEDS_ADMIN\nDONE")
-    assert "dism" in fleetkey.diagnosis("WIN_SSHD_INSTALL_FAILED 50")
+    assert "Win32-OpenSSH" in fleetkey.diagnosis("WIN_SSHD_INSTALL_FAILED checksum")
 
     assert remote_command("python train.py", [0, 1]) == "export CUDA_VISIBLE_DEVICES=0,1; python train.py"
     assert remote_command("python train.py", [0], "pwsh") == "$env:CUDA_VISIBLE_DEVICES = '0'; python train.py"

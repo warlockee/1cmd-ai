@@ -95,11 +95,13 @@ What it does:
   PowerShell 5.1; `1cmd ls --json` says which under "shell"), in the user's
   home, with the exit code of the last command. A change to PATH (something
   just installed) is seen by the next command without restarting anything.
-- **ssh.** `1cmd ssh` and scp use Windows' own OpenSSH server. If it is not
-  running, the hub installs and starts it when the agent has administrator
-  rights, and makes it listen on the machine itself only (`ListenAddress
-  127.0.0.1`): the hub reaches it through the agent, and nothing new is open
-  to the network. A server that already runs is left as it is.
+- **ssh.** `1cmd ssh` and scp need an ssh server on the machine. If none is
+  running, the hub sets one up when the agent has administrator rights:
+  Microsoft's OpenSSH for Windows, from its release page (checked against a
+  pinned checksum), in `C:\Program Files\OpenSSH`. It listens on the machine
+  itself only (`ListenAddress 127.0.0.1`): the hub reaches it through the
+  agent, and nothing new is open to the network. A server that already runs
+  is left as it is. `1cmd ssh <machine>` gives cmd.exe, as Windows does.
 - **Sleep.** A machine that Windows puts to sleep is offline. The agent
   reports it ("sleeps") and the hub says how to turn it off; it is not changed
   for you.
