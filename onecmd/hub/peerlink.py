@@ -209,6 +209,9 @@ def do(reg, action: str, a: str, b: str, run) -> tuple[bool, str]:
             return False, f"no machine named {name!r}"
         if action == "link" and not (m["online"] and m["access"]):
             return False, f"{name} is {'offline' if not m['online'] else 'not accepting commands'}"
+        if action == "link" and m["shell"] != "sh":
+            return False, (f"{name} is a Windows machine, and link does not set those up yet. "
+                           f"From the hub, `1cmd ssh {name}` and scp work.")
         m["origin"] = origins.get(name, "")
         m["login"] = (login if i == 1 and login else m["user"]) or "root"
         if action == "link" and m["login"] != m["user"] and not m["root"]:

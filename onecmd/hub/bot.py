@@ -220,10 +220,13 @@ class Hub:
                                 "and restart the hub.")
                 return
             line = self.join_line()
+            from onecmd.hub.web import windows_line
             await self._say(connector, chat_id,
                             "Paste this on the new machine "
                             f"(works once, for {TOKEN_TTL // 60} minutes):\n\n"
                             f"<code>{html.escape(line)}</code>\n\n"
+                            "On Windows, in PowerShell:\n\n"
+                            f"<code>{html.escape(windows_line(line))}</code>\n\n"
                             "I will tell you here when it has joined.")
         elif cmd == ".invite":
             await self._invite(connector, chat_id, rest)
@@ -355,9 +358,12 @@ class Hub:
             await self._say(connector, chat_id, "Usage: .invite | .invite reset | .invite off")
             return
         line = self.invite_line(reset=rest == "reset")
+        from onecmd.hub.web import windows_line
         await self._say(connector, chat_id,
                         "Reusable line for any new machine:\n\n"
                         f"<code>{html.escape(line)}</code>\n\n"
+                        "On Windows, in PowerShell:\n\n"
+                        f"<code>{html.escape(windows_line(line))}</code>\n\n"
                         + ("A machine that runs it is not in until you approve it here. "
                            "Anyone who has this line can ask, so .invite reset if it leaks."
                            if self._registry._invite_approval else
@@ -607,8 +613,10 @@ class Hub:
         m = next((m for m in self._registry.list() if m.name == name), None)
         if m is None or not m.exec_ok:
             return False
-        from onecmd.hub.fleetkey import install_command
-        fut = self._broker.submit(m.id, install_command(self._fleet_pubkey), 30)
+        from onecmd.hub.fleetkey import install_command, is_windows
+        shell = str(m.inventory.get("shell") or "sh")
+        # On Windows this may first have to install the ssh server, which takes minutes.
+        fut = self._broker.submit(m.id, install_command(self._fleet_pubkey, shell), 600 if is_windows(shell) else 30)
         if self._verify_ssh:
             try:
                 task = asyncio.get_running_loop().create_task(self._check_ssh(name, m.inventory.get("user") or "", fut))
@@ -648,7 +656,7 @@ class Hub:
 
     async def _check_ssh(self, name: str, user: str, fut) -> None:
         """After installing the hub's key: does `1cmd ssh` work?  If not, find out why and say so."""
-        from onecmd.hub.fleetkey import DIAGNOSE, diagnosis
+        from onecmd.hub.fleetkey import diagnose_command, diagnosis
         try:
             r = await asyncio.wait_for(asyncio.wrap_future(fut), 900)
         except asyncio.TimeoutError:
@@ -667,8 +675,11 @@ class Hub:
         why = "it did not answer"
         if m is not None and self._broker is not None:
             try:
-                d = await asyncio.wait_for(asyncio.wrap_future(self._broker.submit(m.id, DIAGNOSE, 30)), 90)
+                script = diagnose_command(str(m.inventory.get("shell") or "sh"))
+                d = await asyncio.wait_for(asyncio.wrap_future(self._broker.submit(m.id, script, 60)), 120)
                 why = diagnosis(d.output) if d.exit == 0 else (d.error or d.output or why)[-200:]
+                if r.exit not in (0, None) and "no obvious cause" in why:      # what the install itself said
+                    why = (r.output or r.error or why).strip()[-300:]
             except asyncio.TimeoutError:
                 pass
         log.warning("ssh to %s through the hub fails: %s; ssh said: %s", name, why, said)

@@ -63,13 +63,15 @@ def ensure_ssh_config(home: Path | None = None, cli: str | None = None) -> None:
     os.chmod(cfg, 0o600)
 
 
-def install_command(pubkey: str) -> str:
+def install_command(pubkey: str, shell: str = "sh") -> str:
     """Idempotent shell command that authorizes *pubkey* for the agent's user.
 
     The home directory comes from the user database, not $HOME: an agent
     running as a system service may have no HOME, and then ~ stays a literal
     "~" (a directory of that name used to be created instead of ~/.ssh).
     """
+    if is_windows(shell):
+        return INSTALL_WINDOWS.replace("__COMMENT__", KEY_COMMENT).replace("__KEY__", pubkey.replace("'", "''"))
     q = shlex.quote(pubkey)
     return ('umask 077; h=${HOME:-$(eval echo ~"$(id -un)")}; f="$h/.ssh/authorized_keys"; '
             'mkdir -p "$h/.ssh" && touch "$f" && '
@@ -134,6 +136,9 @@ grep -qF 1cmd-hub-to-fleet "$h/.ssh/authorized_keys" 2>/dev/null || echo "KEY_MI
 echo DONE
 """
 
+_WIN_FIX = ("on that machine, in a PowerShell window, saying Yes to the prompt: "
+            "& ~\\.1cmd\\python\\python.exe ~\\.1cmd\\agent.py service")
+
 REASONS = {
     "NO_SSHD": "no ssh server is installed there (Ubuntu/Debian/WSL: sudo apt install -y openssh-server)",
     "NOT_LISTENING_22": "its ssh server is not listening on port 22 (start it: sudo systemctl enable --now ssh)",
@@ -142,7 +147,75 @@ REASONS = {
     "NOT_IN_ALLOWUSERS": "its ssh server only lets other users in (AllowUsers)",
     "KEY_MISSING": "the hub's key is not in authorized_keys",
     "HOME_GROUP_WRITABLE": "its home or ~/.ssh is group-writable, so sshd ignores the key (chmod g-w)",
+    "WIN_SSHD_NEEDS_ADMIN": "Windows has no ssh server running there, and the agent has no administrator rights "
+                            "to set one up. Fix %s" % _WIN_FIX,
+    "WIN_ADMIN_NOT_ELEVATED": "its user is an administrator, and Windows takes the keys of administrators from a "
+                              "file the agent cannot write without administrator rights. Fix %s" % _WIN_FIX,
+    "WIN_SSHD_DOWN": "Windows' ssh server is not running there, although the agent may start it",
+    "WIN_SSHD_INSTALL_FAILED": "Windows could not install its ssh server (dism /Online /Add-Capability "
+                               "/CapabilityName:OpenSSH.Server~~~~0.0.1.0 failed; the number after it is why)",
 }
+
+
+def is_windows(shell: str) -> bool:
+    """A machine's agent says what it runs commands with: sh, or PowerShell on Windows."""
+    return shell in ("powershell", "pwsh")
+
+
+_PS_WHO = r"""$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$member = [bool](whoami /groups /fo csv /nh | Select-String -SimpleMatch 'S-1-5-32-544')
+$ssh = Join-Path $env:ProgramData 'ssh'
+# Windows reads the keys of every member of Administrators from one shared file.
+$f = if ($member) { Join-Path $ssh 'administrators_authorized_keys' } else { Join-Path $env:USERPROFILE '.ssh\authorized_keys' }
+"""
+
+# Windows has an ssh server of its own that is usually not installed, so the
+# hub installs it (an agent with administrator rights can).  A server the hub
+# starts listens on the machine itself only: the hub reaches it through the
+# agent, and nothing new is open to the network.  One that already runs is
+# left as it is.
+INSTALL_WINDOWS = r"""$ErrorActionPreference = 'Stop'
+""" + _PS_WHO + r"""$svc = Get-Service sshd -ErrorAction SilentlyContinue
+if (-not $svc -or $svc.Status -ne 'Running') {
+  if (-not $admin) { 'WIN_SSHD_NEEDS_ADMIN'; exit 3 }
+  if (-not $svc) {
+    dism.exe /Online /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /NoRestart /Quiet | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Get-Service sshd -ErrorAction SilentlyContinue)) { "WIN_SSHD_INSTALL_FAILED $LASTEXITCODE"; exit 5 }
+  }
+  Start-Service sshd                      # the first start writes the config and the host keys
+  $cfg = Join-Path $ssh 'sshd_config'
+  $lines = @(Get-Content $cfg)
+  if (-not ($lines -match '^\s*ListenAddress\s')) {
+    Set-Content -Path $cfg -Encoding ascii -Value (@('# 1cmd started this server: it listens on this machine only; the hub reaches it through the agent.', 'ListenAddress 127.0.0.1') + $lines)
+    if (-not (Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction SilentlyContinue)) {
+      New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
+      New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -PropertyType String -Force -Value (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') | Out-Null
+    }
+    Restart-Service sshd
+  }
+  Set-Service sshd -StartupType Automatic
+}
+if ($member -and -not $admin) { 'WIN_ADMIN_NOT_ELEVATED'; exit 4 }
+New-Item -ItemType Directory -Force -Path (Split-Path $f) | Out-Null
+if (-not ((Test-Path $f) -and (Select-String -Path $f -SimpleMatch '__COMMENT__' -Quiet))) { Add-Content -Path $f -Encoding ascii -Value '__KEY__' }
+if ($member) { icacls.exe $f /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null }
+"ok $f"
+Get-ChildItem (Join-Path $ssh 'ssh_host_*_key.pub') -ErrorAction SilentlyContinue | ForEach-Object { $p = (Get-Content $_.FullName -TotalCount 1).Split(' '); "HOSTKEY $($p[0]) $($p[1])" }
+exit 0
+"""
+
+DIAGNOSE_WINDOWS = _PS_WHO + r"""$svc = Get-Service sshd -ErrorAction SilentlyContinue
+if (-not $svc -or $svc.Status -ne 'Running') { if ($admin) { 'WIN_SSHD_DOWN' } else { 'WIN_SSHD_NEEDS_ADMIN' } }
+elseif (-not ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq 22 })) { 'NOT_LISTENING_22' }
+if ($member -and -not $admin) { 'WIN_ADMIN_NOT_ELEVATED' }
+elseif (-not ((Test-Path $f) -and (Select-String -Path $f -SimpleMatch '__COMMENT__' -Quiet))) { 'KEY_MISSING' }
+'DONE'
+exit 0
+"""
+
+
+def diagnose_command(shell: str = "sh") -> str:
+    return DIAGNOSE_WINDOWS.replace("__COMMENT__", KEY_COMMENT) if is_windows(shell) else DIAGNOSE
 
 
 def diagnosis(output: str) -> str:
@@ -185,6 +258,23 @@ It runs as the agent's user, so you can repair access yourself: install or
 start sshd, fix authorized_keys, create a user. `1cmd run` falls back to it on
 its own when ssh fails. Do not ask the owner to paste commands on a machine or
 to send passwords: the owner joined it, which already gives you this channel.
+
+## Windows machines
+
+A machine whose OS in `1cmd ls --json` ("os") is Windows runs commands with
+PowerShell, not sh ("shell" says which: powershell is 5.1, pwsh is 7):
+
+    1cmd exec <machine> -- 'Get-ChildItem $HOME; nvidia-smi'
+    1cmd run --on <machine> --gpu 0 -- python train.py     # works the same
+
+Write PowerShell there: `$env:NAME = "value"` not `export`, `;` not `&&` (5.1
+has no `&&`), `Get-Content`/`Select-String` not cat/grep, paths with `\\`. The
+exit code is that of the last command, as in sh. Start anything long detached
+with `Start-Process -WindowStyle Hidden` (there is no tmux or nohup). scp
+works; rsync does not. USER shows `name+admin` when the agent has
+administrator rights, which is root: winget, services and the registry work
+with no prompt. Without `+admin`, ask the owner once to run, on that machine
+in PowerShell: `& ~\\.1cmd\\python\\python.exe ~\\.1cmd\\agent.py service`.
 
 ## Root on a machine
 

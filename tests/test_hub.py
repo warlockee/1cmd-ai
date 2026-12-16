@@ -1407,7 +1407,8 @@ def test_fleetkey_install_command_is_idempotent(tmp_path):
     env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"]}
     for _ in range(2):
         r = subprocess.run(["/bin/sh", "-c", cmd], env=env, capture_output=True, text=True)
-        assert r.returncode == 0 and r.stdout.strip() == f"ok {tmp_path}/.ssh/authorized_keys"
+        # the first line; a machine with ssh host keys lists them after it
+        assert r.returncode == 0 and r.stdout.splitlines()[0] == f"ok {tmp_path}/.ssh/authorized_keys"
     ak = tmp_path / ".ssh" / "authorized_keys"
     assert ak.read_text().count("1cmd-hub-to-fleet") == 1
     assert stat.S_IMODE(ak.stat().st_mode) == 0o600
@@ -2286,3 +2287,88 @@ def test_hub_pins_the_host_keys_the_machine_reports(tmp_path):
     assert not (tmp_path / ".ssh" / "known_hosts_1cmd.old").exists()
     fleetkey.unpin_host_keys("box", home=tmp_path)
     assert kh.read_text().splitlines() == ["m-other ssh-ed25519 AAAAother"]
+
+
+# ---- Windows machines ------------------------------------------------------------------
+# What can be checked without Windows; tests/test_windows.py does the rest on Windows.
+
+async def test_join_link_answers_powershell_with_powershell(live_hub):
+    import asyncio
+    import urllib.request
+    hub, conn, reg, url = live_hub
+    from onecmd.hub.web import windows_line
+    line = hub.join_line()
+    assert windows_line(line) == f"irm {line.split()[2]} | iex" and windows_line(None) is None
+
+    def get(link, agent):
+        req = urllib.request.Request(link, headers={"User-Agent": agent})
+        return urllib.request.urlopen(req, timeout=10).read().decode()
+    link = line.split()[2]
+    ps = await asyncio.to_thread(get, link, "Mozilla/5.0 (Windows NT 10.0; Microsoft Windows 10.0.26100; en-US) "
+                                 "PowerShell/7.5.4")
+    sh = await asyncio.to_thread(get, link, "curl/8.5.0")
+    assert sh.startswith("#!/bin/sh") and "python3" in sh
+    assert not ps.startswith("#!") and f"$Hub = '{url}'" in ps and "$Token = '" + link.rsplit("/", 1)[1] + "'" in ps
+    assert "__" not in ps and "python-3.12.10-embed-$Arch.zip" in ps and "Get-FileHash" in ps
+    assert ps.index("$Agent join") < ps.index("$Agent service")
+    bad = await asyncio.to_thread(get, url + "/j/" + "x" * 24, "WindowsPowerShell/5.1")
+    assert bad.startswith("Write-Host") and "expired" in bad
+    await hub.on_message(conn, "1", "1", ".join")
+    assert "On Windows, in PowerShell" in conn.sent[-1][1] and "| iex</code>" in conn.sent[-1][1]
+
+
+def test_windows_gets_powershell_from_the_hub():
+    import base64
+    from onecmd.hub import fleetkey
+    from onecmd.hub.cli import remote_command
+    pub = "ssh-ed25519 AAAAtest 1cmd-hub-to-fleet"
+    for shell in ("powershell", "pwsh"):
+        script = fleetkey.install_command(pub, shell)
+        assert "administrators_authorized_keys" in script and f"-Value '{pub}'" in script and "__" not in script
+        assert "ListenAddress 127.0.0.1" in script and "umask" not in script
+        assert "Get-Service sshd" in fleetkey.diagnose_command(shell)
+    assert fleetkey.install_command(pub).startswith("umask 077") and fleetkey.diagnose_command() == fleetkey.DIAGNOSE
+    assert "administrator rights" in fleetkey.diagnosis("WIN_SSHD_NEEDS_ADMIN\nDONE")
+    assert "dism" in fleetkey.diagnosis("WIN_SSHD_INSTALL_FAILED 50")
+
+    assert remote_command("python train.py", [0, 1]) == "export CUDA_VISIBLE_DEVICES=0,1; python train.py"
+    assert remote_command("python train.py", [0], "pwsh") == "$env:CUDA_VISIBLE_DEVICES = '0'; python train.py"
+    over_ssh = remote_command("python train.py", [0], "powershell", ssh=True)
+    assert over_ssh.startswith("powershell -NoProfile -NonInteractive -EncodedCommand ")
+    text = base64.b64decode(over_ssh.split()[-1]).decode("utf-16-le")
+    assert "$env:CUDA_VISIBLE_DEVICES = '0'; python train.py" in text and "exit $LASTEXITCODE" in text
+
+
+def test_pool_shows_a_windows_machine_and_link_refuses_it(tmp_path):
+    from onecmd.hub import peerlink, pool
+    from onecmd.hub.web import risk_text
+    reg = Registry(str(tmp_path / "m.sqlite"))
+    win = {"hostname": "desk", "os": "Windows 11 Professional", "cpus": 16, "mem_mb": 65536, "user": "erik",
+           "shell": "powershell", "root": "admin", "risks": ["sleeps"]}
+    a = reg.join(reg.new_token(), win)[0]
+    b = reg.join(reg.new_token(), {"hostname": "box", "os": "Ubuntu 24.04", "cpus": 8, "mem_mb": 8192, "user": "u"})[0]
+    for m in (a, b):
+        reg.heartbeat(m.id, None)
+    snap = {m["name"]: m for m in pool.snapshot(reg)}
+    assert snap[a.name]["shell"] == "powershell" and snap[a.name]["root"] == "admin"
+    assert snap[b.name]["shell"] == "sh"
+    assert "erik+admin" in pool.table(list(snap.values()))
+    ok, msg = peerlink.do(reg, "link", b.name, a.name, lambda *x: {"exit": 1})
+    assert not ok and "Windows machine" in msg
+    for code in ("no-task", "login-only"):
+        assert "agent.py service" in risk_text(code) and "python3" not in risk_text(code)
+    assert "powercfg" in risk_text("sleeps")
+
+
+def test_agent_windows_pieces_load_everywhere():
+    """The Windows half of the agent is plain Python until it is called: it must at least be sound."""
+    import xml.etree.ElementTree as ET
+    agent = _load_agent("agent_windows_pieces")
+    assert agent.WIN is False and agent._NOWIN == {}
+    xml = agent._win_task_xml("S-1-5-21-1-2-3-1001", True, r"C:\Users\a & b\pythonw.exe", '"C:\\x\\agent.py" supervise boot')
+    root = ET.fromstring(xml.split("?>", 1)[1])
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    assert root.find(".//t:Command", ns).text == r"C:\Users\a & b\pythonw.exe"
+    assert root.find(".//t:UserId", ns).text == "S-1-5-21-1-2-3-1001"
+    assert agent.inventory()["shell"] == "sh"
+    assert agent.PS_TAIL.strip().endswith("exit 0")

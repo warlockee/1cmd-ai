@@ -61,7 +61,7 @@ def call(name: str, a: dict[str, Any], reg=None, run=subprocess.run) -> tuple[st
     if isinstance(m, str):
         return m[0].upper() + m[1:] + ".", True
     timeout = max(1, min(600, int(a.get("timeout_s") or 120)))
-    argv = ["ssh", "-o", "BatchMode=yes", ssh_dest(m), remote_command(str(a["command"]), idx)]
+    argv = ["ssh", "-o", "BatchMode=yes", ssh_dest(m), remote_command(str(a["command"]), idx, m["shell"], ssh=True)]
     try:
         r = run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:

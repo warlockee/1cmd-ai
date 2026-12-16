@@ -40,7 +40,9 @@ def snapshot(reg: Registry) -> list[dict[str, Any]]:
         out.append({
             "name": m.name, "id": m.id, "online": online, "access": bool(m.exec_ok),
             "user": inv.get("user") or "", "labels": list(m.labels),
-            # "root": the agent is root; "sudo": sudo needs no password; "": neither
+            "os": inv.get("os") or "", "shell": inv.get("shell") or "sh",      # sh, or powershell/pwsh on Windows
+            # "root": the agent is root; "sudo": sudo needs no password; "admin": a
+            # Windows agent with administrator rights; "": none of these
             "root": "root" if inv.get("user") == "root" else (inv.get("root") or ""),
             "risks": [r for r in inv.get("risks") or [] if isinstance(r, str)][:8],
             "seen_s_ago": max(0, round(now - m.last_seen)),
@@ -69,7 +71,7 @@ def table(snap: list[dict[str, Any]]) -> str:
         rows.append((m["name"], state, gpu, vram,
                      "-" if m["cpu_pct"] is None else f"{round(m['cpu_pct'])}% of {m['cpus']}",
                      f(m["mem_free_gb"], "GB"), f(m["disk_free_gb"], "GB"),
-                     (m["user"] or "-") + ("+sudo" if m["root"] == "sudo" else ""),
+                     (m["user"] or "-") + ("+" + m["root"] if m["root"] in ("sudo", "admin") else ""),
                      ",".join(m["labels"]) or "-"))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)

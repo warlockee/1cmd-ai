@@ -251,12 +251,14 @@ function linkBox(st,m){const b=$("div","admin"),mine=(last.links||[]).filter(l=>
   if(st.linkMsg)b.append($("div","note",st.linkMsg));return b}
 // ---- panels above the board
 function addPanel(){const st=S("+"),p=$("section","panel");p.append($("h2",null,"Add a machine"));
-  const get=kind=>act(st,async()=>{const d=await post("/dash/join",{kind});if(kind==="once"){st.once=d.line;st.minutes=d.minutes}else{st.invite=d.line;st.approval=d.approval}});
+  const get=kind=>act(st,async()=>{const d=await post("/dash/join",{kind});if(kind==="once"){st.once=d.line;st.onceWin=d.windows;st.minutes=d.minutes}else{st.invite=d.line;st.inviteWin=d.windows;st.approval=d.approval}});
+  const win=line=>{if(!line)return;p.append($("p","note","On Windows, in PowerShell (it brings its own Python; say Yes to the one prompt for administrator rights):"));
+    const l=$("div","line");l.append($("code",null,line),copyBtn(line));p.append(l)};
   if(st.once){p.append($("p",null,"Paste this on the new machine. It needs only curl and python3, no root. Works once, for "+st.minutes+" minutes."));
-    const l=$("div","line");l.append($("code",null,st.once),copyBtn(st.once));p.append(l)}
+    const l=$("div","line");l.append($("code",null,st.once),copyBtn(st.once));p.append(l);win(st.onceWin)}
   const more=$("div","line"),again=$("button","btn sm",st.once?"New one-time line":"One-time line");again.onclick=get("once");more.append(again);
   if(st.invite){p.append($("p",null,"Reusable line: every machine that runs it "+(st.approval?"asks to join and waits for your approval.":"joins straight away.")+" Anyone who has it can join, so replace it if it leaks."));
-    const l=$("div","line");l.append($("code",null,st.invite),copyBtn(st.invite));p.append(l)}
+    const l=$("div","line");l.append($("code",null,st.invite),copyBtn(st.invite));p.append(l);win(st.inviteWin)}
   const inv=$("button","btn sm",st.invite?"Replace reusable line":last.invite_on?"Show reusable line":"Make a reusable line");
   inv.onclick=get(st.invite?"invite_reset":"invite");more.append(inv);
   if(last.invite_on||st.invite){const off=$("button","btn sm","Turn reusable line off");off.onclick=get("invite_off");more.append(off)}

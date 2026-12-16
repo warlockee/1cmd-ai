@@ -6,8 +6,9 @@
   agent.py inventory                 print what would be reported
   agent.py metrics                   print current usage as reported
   agent.py exec off|on               refuse / accept commands sent from the hub
-  agent.py service                   run the agent as a service (systemd, launchd),
-                                     the best kind this machine and user allow
+  agent.py service                   run the agent as a service (systemd, launchd,
+                                     a Windows scheduled task), the best kind this
+                                     machine and user allow
   agent.py root on|off               let the agent use sudo without a password
                                      (asks for yours once; off takes it back)
   agent.py connect <machine> [port] [--try <addr,addr>]
@@ -18,7 +19,7 @@
                                      to machines the hub owner linked this one to
 
 The hub owner can run shell commands on this machine as the user the agent
-runs as.  `agent.py exec off` turns that off locally (file ~/.1cmd/no-exec).
+runs as (sh; PowerShell on Windows).  `agent.py exec off` turns that off locally (file ~/.1cmd/no-exec).
 
 While running, the agent replaces itself with the hub's current agent.py when
 the hub announces a different one (checked by SHA-256 before it is installed).
@@ -42,7 +43,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.14"
+VERSION = "0.15"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -51,18 +52,24 @@ _jobs_running = 0
 _tunnels_open = 0
 _jobs_lock = threading.Lock()
 INVENTORY_EVERY = 3600      # resend inventory at least this often (seconds)
+WIN = os.name == "nt"
+DIR = os.path.dirname(STATE)
+_NOWIN = {"creationflags": 0x08000000} if WIN else {}      # Windows: no console window for a child
+UPDATED = 75                # exit code on Windows: a new agent.py is in place, start it
 
 
 def _run(cmd, timeout=10):
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=timeout, universal_newlines=True)
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                           timeout=timeout, universal_newlines=True, errors="replace", **_NOWIN)
         return p.stdout if p.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
 
 
 def _mem_mb():
+    if WIN:
+        return _win_mem()[0]
     try:
         with open("/proc/meminfo") as f:
             for line in f:
@@ -75,6 +82,8 @@ def _mem_mb():
 
 
 def _os_name():
+    if WIN:
+        return ("Windows %s %s" % (platform.release(), platform.win32_edition() or "")).strip()
     try:
         with open("/etc/os-release") as f:
             for line in f:
@@ -124,6 +133,15 @@ def _cloud_region():
 
 def _machine_uid():
     """A stable id for this machine: a hash of the OS machine id, never the id itself."""
+    if WIN:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                                winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                raw = str(winreg.QueryValueEx(k, "MachineGuid")[0]).strip()
+        except OSError:
+            raw = ""
+        return hashlib.sha256(("1cmd:" + raw).encode()).hexdigest()[:32] if raw else ""
     for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
         try:
             with open(path) as f:
@@ -154,6 +172,7 @@ def inventory():
         "docker": docker,
         "video_devices": sorted(glob.glob("/dev/video*")),
         "user": _login_env().get("USER", ""),
+        "shell": _win_shell(os.environ.get("PATH", ""))[0] if WIN else "sh",   # what commands are run with
         "root": _root_state(),
         "risks": _risks(),
         "agent": VERSION,
@@ -169,9 +188,12 @@ def _cpu_percent():
     """CPU busy % since the previous call (Linux); load average otherwise."""
     global _prev_cpu
     try:
-        with open("/proc/stat") as f:
-            parts = [int(x) for x in f.readline().split()[1:9]]
-        idle, total = parts[3] + parts[4], sum(parts)
+        if WIN:
+            idle, total = _win_cpu_times()
+        else:
+            with open("/proc/stat") as f:
+                parts = [int(x) for x in f.readline().split()[1:9]]
+            idle, total = parts[3] + parts[4], sum(parts)
         prev, _prev_cpu = _prev_cpu, (idle, total)
         if prev and total > prev[1]:
             return round(100.0 * (1 - (idle - prev[0]) / float(total - prev[1])), 1)
@@ -184,6 +206,9 @@ def _cpu_percent():
 
 
 def _mem_used_mb():
+    if WIN:
+        total, avail = _win_mem()
+        return total - avail if total else None
     total = avail = None
     try:
         with open("/proc/meminfo") as f:
@@ -272,8 +297,8 @@ def _maybe_update(hub, want):
             return
         with open(tmp, "wb") as f:
             f.write(data)
-        trial = subprocess.run([sys.executable, tmp, "run", "--once"], timeout=180,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        trial = subprocess.run([sys.executable, tmp, "run", "--once"], timeout=180, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_NOWIN)
         if trial.returncode != 0:
             os.remove(tmp)
             return
@@ -288,6 +313,11 @@ def _maybe_update(hub, want):
         except OSError:
             pass
         return
+    if WIN:                                   # no exec in place here: end, and be started again
+        if not os.environ.get("ONECMD_SERVICE"):
+            subprocess.Popen([sys.executable, path, "run"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True, creationflags=0x00000008 | 0x00000200)
+        os._exit(UPDATED)
     os.execv(sys.executable, [sys.executable, path, "run"])
 
 
@@ -333,6 +363,7 @@ def _login_env():
         env.setdefault("SHELL", pw.pw_shell or "/bin/sh")
     except (ImportError, KeyError):
         env.setdefault("HOME", os.path.expanduser("~"))
+        env.setdefault("USER", env.get("USERNAME", ""))
     return env
 
 
@@ -348,6 +379,8 @@ def _root_state():
     six hours, and right after `agent.py root on|off` touches ROOT_MARK.
     """
     global _root_seen
+    if WIN:
+        return "admin" if _win_elevated() else ""
     if os.getuid() == 0:
         return "root"
     try:
@@ -368,6 +401,11 @@ def _root_state():
 def cmd_root(flag):
     """Give (or take back) password-free sudo for this user, so the hub can do admin work here."""
     user = _login_env().get("USER", "")
+    if WIN:
+        print("1cmd: on Windows the agent has administrator rights when it was installed with them.\n"
+              "Run in a PowerShell window, and say Yes to the prompt:  & '%s' '%s' service"
+              % (sys.executable, _self_path()))
+        return 0 if _win_elevated() else 1
     if os.getuid() == 0:
         print("1cmd: the agent here already runs as root; nothing to do")
         return 0
@@ -466,7 +504,7 @@ def _sh(argv, timeout=60):
     """Run quietly; True when it exits 0."""
     try:
         return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=timeout).returncode == 0
+                              stderr=subprocess.DEVNULL, timeout=timeout, **_NOWIN).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -502,6 +540,8 @@ def cmd_service():
     Used by the join line, and by hand later (after `root on`, or once an
     admin enabled lingering) to move an agent that runs unprotected into one.
     """
+    if WIN:
+        return _win_service()
     env = _login_env()
     user, home, uid = env["USER"], env["HOME"], os.getuid()
     me, log_path = _self_path(), os.path.join(os.path.dirname(STATE), "agent.log")
@@ -582,6 +622,317 @@ def cmd_service():
     return 0
 
 
+# ---- Windows ---------------------------------------------------------------------------
+#
+# The same agent, with what Windows has instead: commands run with PowerShell,
+# a scheduled task (and a small supervisor) keeps the agent running, and
+# "root" is a task that was registered with administrator rights.
+
+TASK = "1cmd agent"
+
+
+def _win_elevated():
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _win_mem():
+    """(total MB, available MB)."""
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + \
+                   [(n, ctypes.c_ulonglong) for n in ("total", "avail", "page_total", "page_avail",
+                                                      "virt_total", "virt_avail", "ext")]
+    s = Status()
+    s.length = ctypes.sizeof(Status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+        return 0, 0
+    return s.total // 2**20, s.avail // 2**20
+
+
+def _win_cpu_times():
+    """(idle, total) time of all processors since boot."""
+    import ctypes
+    idle, kernel, user = ctypes.c_ulonglong(), ctypes.c_ulonglong(), ctypes.c_ulonglong()
+    if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        raise OSError("GetSystemTimes failed")
+    return idle.value, kernel.value + user.value          # kernel time includes idle time
+
+
+def _win_env():
+    """The environment a new login would get now.
+
+    The agent's own was fixed when it started, so without this a program
+    installed since then (PATH changed in the registry) would not be found
+    until the agent restarts.
+    """
+    import winreg
+    env = dict(os.environ)
+    paths = []
+    for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(root, key) as k:
+                for i in range(winreg.QueryInfoKey(k)[1]):
+                    name, value, kind = winreg.EnumValue(k, i)
+                    if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or name.upper() == "USERNAME":
+                        continue
+                    value = winreg.ExpandEnvironmentStrings(str(value))
+                    if name.upper() == "PATH":
+                        paths.append(value)
+                    else:
+                        env[name.upper()] = value
+        except OSError:
+            pass
+    if paths:
+        env["PATH"] = ";".join(p.strip(";") for p in paths if p.strip(";"))
+    return env
+
+
+def _win_shell(path):
+    """(name, program): PowerShell 7 when it is installed, else the Windows PowerShell every Windows has."""
+    for name in ("pwsh", "powershell"):
+        found = shutil.which(name, path=path)
+        if found:
+            return name, found
+    return "powershell", os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
+                                      "WindowsPowerShell", "v1.0", "powershell.exe")
+
+
+# Around a command: output as UTF-8, and the exit code a shell would give (that
+# of the last thing that ran), which PowerShell on its own does not report.
+PS_HEAD = ("$ProgressPreference = 'SilentlyContinue'\n"
+           "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; "
+           "$OutputEncoding = [Console]::OutputEncoding } catch {}\n")
+PS_TAIL = "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\nexit 0\n"
+_job_seq = 0
+
+
+def _win_start(cmd):
+    """Start *cmd* with PowerShell, from a script file (no quoting to get wrong).  Returns (process, file)."""
+    global _job_seq
+    env = _win_env()
+    with _jobs_lock:
+        _job_seq += 1
+        seq = _job_seq
+    folder = os.path.join(DIR, "jobs")
+    os.makedirs(folder, exist_ok=True)
+    script = os.path.join(folder, "%d-%d.ps1" % (os.getpid(), seq))
+    with open(script, "w", encoding="utf-8-sig", newline="") as f:
+        f.write(PS_HEAD + cmd + PS_TAIL)
+    argv = [_win_shell(env.get("PATH", ""))[1], "-NoLogo", "-NoProfile", "-NonInteractive",
+            "-ExecutionPolicy", "Bypass", "-File", script]
+    home = env.get("USERPROFILE") or os.path.expanduser("~")
+    # Outside the task's job object when Windows allows it, so that ending the
+    # agent does not end what it started; no console window; its own group.
+    for breakaway in (0x01000000, 0):
+        try:
+            return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    cwd=home, env=env, creationflags=0x08000000 | 0x00000200 | breakaway), script
+        except OSError:
+            if not breakaway:
+                os.remove(script)
+                raise
+
+
+def _win_sid():
+    out = _run(["whoami", "/user", "/fo", "csv", "/nh"]).strip()
+    sid = out.rsplit(",", 1)[-1].strip().strip('"')
+    return sid if sid.startswith("S-1-") else ""
+
+
+def _win_sleeps():
+    """True when Windows puts this machine to sleep after a while on mains power."""
+    import re
+    out = _run(["powercfg", "/query", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"])
+    found = re.findall(r"0x[0-9a-fA-F]{8}", out)       # ... the last two: on mains, on battery
+    return len(found) >= 2 and int(found[-2], 16) != 0
+
+
+def _win_task_xml(sid, boot, command, arguments):
+    from xml.sax.saxutils import escape
+    trigger = ("<BootTrigger><Enabled>true</Enabled></BootTrigger>" if boot else
+               "<LogonTrigger><Enabled>true</Enabled><UserId>%s</UserId></LogonTrigger>" % sid)
+    logon, level = ("S4U", "HighestAvailable") if boot else ("InteractiveToken", "LeastPrivilege")
+    return ('<?xml version="1.0" encoding="UTF-16"?>\n'
+            '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+            '<RegistrationInfo><Description>1cmd machine agent: reports to the hub and runs what it sends'
+            '</Description></RegistrationInfo>\n'
+            '<Triggers>%s</Triggers>\n'
+            '<Principals><Principal id="Author"><UserId>%s</UserId><LogonType>%s</LogonType>'
+            '<RunLevel>%s</RunLevel></Principal></Principals>\n'
+            '<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>'
+            '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>'
+            '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>'
+            '<StartWhenAvailable>true</StartWhenAvailable><AllowStartOnDemand>true</AllowStartOnDemand>'
+            '<Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>'
+            # 4 is normal priority; a task's default (7) would run every job at low CPU and disk priority.
+            '<Priority>4</Priority>'
+            '<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure></Settings>\n'
+            '<Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments></Exec></Actions>\n'
+            '</Task>\n' % (trigger, sid, logon, level, escape(command), escape(arguments)))
+
+
+def _win_pythonw():
+    """python without a console window, for what runs in the background."""
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return pyw if os.path.exists(pyw) else sys.executable
+
+
+def _win_supervisor(base):
+    try:
+        with open(os.path.join(base, "supervisor.json")) as f:
+            got = json.load(f)
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _win_stop_old(base):
+    """End an agent started earlier.  Not the jobs it started: those run on."""
+    old = _win_supervisor(base)
+    for key in ("supervisor", "agent"):
+        if isinstance(old.get(key), int) and old[key] != os.getpid():
+            _sh(["taskkill", "/F", "/PID", str(old[key])])
+
+
+def _win_started(base, since, wait=25):
+    end = time.time() + wait
+    while time.time() < end:
+        if _win_supervisor(base).get("at", 0) >= since:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _win_register(base, sid, boot):
+    """Register the task that keeps the agent running, start it, and see that it did start."""
+    xml = os.path.join(base, "task.xml")
+    how = "boot" if boot else "logon"
+    with open(xml, "w", encoding="utf-16") as f:
+        f.write(_win_task_xml(sid, boot, _win_pythonw(), '"%s" supervise %s' % (os.path.join(base, "agent.py"), how)))
+    try:
+        if not sid or not _sh(["schtasks", "/Create", "/TN", TASK, "/XML", xml, "/F"]):
+            return False
+    finally:
+        os.remove(xml)
+    since = time.time()
+    _win_stop_old(base)
+    _sh(["schtasks", "/Run", "/TN", TASK])
+    if _win_started(base, since):
+        return True
+    _sh(["schtasks", "/Delete", "/TN", TASK, "/F"])
+    return False
+
+
+def _win_run_key(value):
+    """Start at login without Task Scheduler: the user's Run key (None removes it)."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                            winreg.KEY_SET_VALUE) as k:
+            if value:
+                winreg.SetValueEx(k, TASK, 0, winreg.REG_SZ, value)
+            else:
+                winreg.DeleteValue(k, TASK)
+        return True
+    except OSError:
+        return False
+
+
+def _win_service_admin(sid, result):
+    """The part of `service` that needs administrator rights; started by it, elevated."""
+    ok = _win_register(os.path.dirname(_self_path()), sid, boot=True)
+    with open(result, "w") as f:
+        f.write("ok" if ok else "failed")
+    return 0 if ok else 1
+
+
+def _win_service():
+    base, me = os.path.dirname(_self_path()), _self_path()
+    sid = _win_sid()
+    boot_note = ("1cmd: the agent runs as a scheduled task with administrator rights. It starts with Windows,\n"
+                 "before anyone logs in, and the hub can do admin work here.")
+    if _win_elevated():
+        if _win_register(base, sid, boot=True):
+            _win_run_key(None)
+            print(boot_note)
+            return 0
+    elif sid and os.environ.get("ONECMD_NO_ROOT") != "1" and sys.stdin is not None and sys.stdin.isatty():
+        print("1cmd: Windows now asks once for administrator rights. With them the agent starts with the\n"
+              "machine and the hub can do admin work here (install software, set up ssh). No skips it.")
+        sys.stdout.flush()
+        result = os.path.join(base, "service.result")
+        try:
+            os.remove(result)
+        except OSError:
+            pass
+        q = lambda text: text.replace("'", "''")
+        ps = ("try { Start-Process -FilePath '%s' -ArgumentList '%s' -Verb RunAs -Wait -WindowStyle Hidden } "
+              "catch { exit 1 }" % (q(sys.executable), q('"%s" service-admin %s "%s"' % (me, sid, result))))
+        _sh([_win_shell(os.environ.get("PATH", ""))[1], "-NoProfile", "-Command", ps], timeout=600)
+        try:
+            with open(result) as f:
+                ok = f.read().strip() == "ok"
+            os.remove(result)
+        except OSError:
+            ok = False
+        if ok:
+            _win_run_key(None)
+            print(boot_note)
+            return 0
+    # Without administrator rights: for this user, from their login on.
+    if _win_register(base, sid, boot=False):
+        _win_run_key(None)
+    else:
+        _win_stop_old(base)
+        since = time.time()
+        argv = [_win_pythonw(), me, "supervise", "logon"]
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         close_fds=True, creationflags=0x00000008 | 0x00000200)
+        if not (_win_run_key(subprocess.list2cmdline(argv)) and _win_started(base, since)):
+            print("1cmd: could not set the agent up to start by itself; it runs until this login ends")
+            return 1
+    print("1cmd: the agent runs without administrator rights. It starts when %s logs in to Windows, not\n"
+          "before, and the hub cannot do admin work here (install software, set up ssh).\n"
+          "To change that, in a PowerShell window, saying Yes to the prompt:\n"
+          "  & '%s' '%s' service" % (_login_env().get("USER", "this user"), sys.executable, me))
+    return 0
+
+
+def cmd_supervise(how):
+    """Windows: keep the agent running.  This is what the scheduled task starts.
+
+    Windows cannot replace a running program in place, so an agent that has
+    updated itself ends with UPDATED and is started again from here, as it is
+    after a crash.  Ends for good when the hub has forgotten this machine.
+    """
+    import msvcrt
+    base = os.path.dirname(_self_path())
+    lock = open(os.path.join(base, "supervisor.lock"), "a")
+    try:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)       # one supervisor per agent
+    except OSError:
+        return 0
+    env = dict(os.environ, ONECMD_SERVICE=how)
+    while True:
+        with open(os.path.join(base, "agent.log"), "ab") as log:
+            proc = subprocess.Popen([sys.executable, _self_path(), "run"], stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=log, env=env, **_NOWIN)
+        tmp = os.path.join(base, "supervisor.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump({"supervisor": os.getpid(), "agent": proc.pid, "how": how, "at": time.time()}, f)
+        os.replace(tmp, os.path.join(base, "supervisor.json"))
+        code = proc.wait()
+        if code == 0 or not os.path.exists(STATE):
+            return 0
+        time.sleep(1 if code == UPDATED else 10)
+
+
 _risks_seen = None
 
 
@@ -599,6 +950,11 @@ def _risks():
     if _risks_seen and time.time() - _risks_seen[1] < 3600:
         return _risks_seen[0]
     out = []
+    if WIN:
+        how = os.environ.get("ONECMD_SERVICE", "")
+        out = (["no-task"] if not how else [] if how == "boot" else ["login-only"]) + (["sleeps"] if _win_sleeps() else [])
+        _risks_seen = (out, time.time())
+        return out
     if not os.environ.get("INVOCATION_ID") and os.environ.get("XPC_SERVICE_NAME") != LAUNCHD:
         out.append("no-service")
     try:
@@ -651,12 +1007,16 @@ def run_command(cmd, timeout):
     if os.path.exists(NO_EXEC):
         return 126, "remote commands are turned off on this machine (agent.py exec on)", 0.0
     start = time.time()
-    env = _login_env()
-    env["PATH"] = env.get("PATH", "") + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    script = None
     try:
-        proc = subprocess.Popen(_scope_prefix() + ["/bin/sh", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, cwd=env["HOME"], env=env,
-                                start_new_session=True)
+        if WIN:
+            proc, script = _win_start(cmd)
+        else:
+            env = _login_env()
+            env["PATH"] = env.get("PATH", "") + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            proc = subprocess.Popen(_scope_prefix() + ["/bin/sh", "-c", cmd], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=env["HOME"], env=env,
+                                    start_new_session=True)
     except OSError as e:
         return 127, "cannot start: %s" % e, 0.0
     try:
@@ -664,12 +1024,23 @@ def run_command(cmd, timeout):
         code, note = proc.returncode, ""
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)       # the whole group, not just the shell
+            if WIN:
+                _sh(["taskkill", "/T", "/F", "/PID", str(proc.pid)])    # the whole tree, not just the shell
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             proc.kill()
-        out, _ = proc.communicate()
+        try:
+            out, _ = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:     # something it started still holds the pipe
+            out = b""
         code, note = 124, "\n[stopped after %ds]" % timeout
-    text = out.decode("utf-8", "replace")
+    if script:
+        try:
+            os.remove(script)
+        except OSError:
+            pass
+    text = (out or b"").decode("utf-8", "replace")
     if len(text) > MAX_OUTPUT:
         text = "[... earlier output cut ...]\n" + text[-MAX_OUTPUT:]
     return code, text + note, round(time.time() - start, 2)
@@ -871,8 +1242,16 @@ def _direct_route(name, port, addrs):
     return found or None
 
 
+def _binary_stdio():
+    if WIN:                                   # no newline translation on the byte stream
+        import msvcrt
+        for fd in (0, 1):
+            msvcrt.setmode(fd, os.O_BINARY)
+
+
 def _bridge(sock):
     """stdio <-> a socket, until both directions have ended."""
+    _binary_stdio()
     def to_stdout():
         try:
             while True:
@@ -939,6 +1318,7 @@ def cmd_connect(name, port=22, addrs=(), probe=False):
         sys.stderr.write("1cmd: cannot reach the hub: %s\n" % e)
         return 1
     pid = resp.get("id", "")
+    _binary_stdio()
     down, up = _hub_conn(st["hub"], 3600), _hub_conn(st["hub"], 3600)
     stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
 
@@ -1020,7 +1400,8 @@ def cmd_run(once=False):
     interval, backoff = 30, 5
     last_inv, last_inv_at = None, 0.0
     if not once:
-        _protect_unit()
+        if not WIN:
+            _protect_unit()
         threading.Thread(target=_job_loop, args=(st, auth), daemon=True).start()
     while True:
         usage = metrics()
@@ -1063,6 +1444,10 @@ def main(argv):
         return cmd_connect(argv[2], port, addrs, probe="--probe" in rest)
     if len(argv) == 2 and argv[1] == "service":
         return cmd_service()
+    if WIN and len(argv) == 3 and argv[1] == "supervise":
+        return cmd_supervise(argv[2])
+    if WIN and len(argv) == 4 and argv[1] == "service-admin":
+        return _win_service_admin(argv[2], argv[3])
     if len(argv) == 3 and argv[1] == "root" and argv[2] in ("on", "off"):
         return cmd_root(argv[2])
     if len(argv) >= 2 and argv[1] == "run":

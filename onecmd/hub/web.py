@@ -1,6 +1,7 @@
 """Hub HTTP API for machines.  Put TLS in front of it (see docs/hub.md).
 
   GET  /j/{token}      shell script that enrols the machine running it
+                       (a PowerShell one when PowerShell asks: Windows)
                        (token: one-time from .join, or the standing invite key)
   GET  /agent.py       the agent (no secrets in it)
   POST /api/join       {token, inventory} -> {id, secret, name}
@@ -66,6 +67,16 @@ def risk_text(code: str) -> str:
         return ("the agent is a user service without lingering: it stops when that user's last login ends. "
                 "Fix there: `sudo loginctl enable-linger <user>`, or `python3 ~/.1cmd/agent.py root on` "
                 "(which also does it)")
+    win_fix = ("Fix there, in a PowerShell window (say Yes to the prompt): "
+               "`& ~\\.1cmd\\python\\python.exe ~\\.1cmd\\agent.py service`")
+    if code == "no-task":
+        return "the agent is a plain process: nothing starts it again after a crash or a restart of Windows. " + win_fix
+    if code == "login-only":
+        return ("the agent starts when its user logs in to Windows, not with the machine, and has no administrator "
+                "rights (the hub cannot install software or set up ssh there). " + win_fix)
+    if code == "sleeps":
+        return ("Windows puts this machine to sleep when it is idle, and it is offline while asleep. "
+                "Fix from the hub: `1cmd exec <machine> -- powercfg /change standby-timeout-ac 0`")
     return code[:120]
 
 JOIN_SCRIPT = r'''#!/bin/sh
@@ -94,6 +105,59 @@ fi
 python3 "$DIR/agent.py" service
 echo "1cmd: done. This machine now reports to the hub."
 '''
+
+# The same for Windows: what `irm <join link> | iex` runs in PowerShell.
+PYTHON_WIN = ("3.12.10", {"amd64": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
+                          "arm64": "3065efc3d382d1cda66757ac71ade11904fa6e350f5a97eb74811acd71ba5532",
+                          "win32": "084b9eb24cb848605c895d05b738fbc2572efc8b4c18c415a824065864a2b853"})
+
+JOIN_PS = r'''# 1cmd: enrol this Windows machine.  Generated for one use; the token expires.
+& {
+  $ErrorActionPreference = 'Stop'
+  $ProgressPreference = 'SilentlyContinue'
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  $Hub = '__HUB__'
+  $Token = '__TOKEN__'
+  $Dir = Join-Path $env:USERPROFILE '.1cmd'
+  $Py = Join-Path $Dir 'python\python.exe'
+  $Agent = Join-Path $Dir 'agent.py'
+  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+  if (-not (Test-Path $Py)) {
+    # Windows has no Python of its own.  The agent gets a private copy from
+    # python.org (11 MB, checked against its checksum): nothing is installed
+    # system-wide and a Python you already have is left alone.
+    $Cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $Arch = switch ($Cpu) { 'ARM64' { 'arm64' } 'x86' { 'win32' } default { 'amd64' } }
+    $Sums = @{ amd64 = '__SUM_amd64__'; arm64 = '__SUM_arm64__'; win32 = '__SUM_win32__' }
+    $Zip = Join-Path $Dir 'python.zip'
+    Write-Host '1cmd: getting Python for the agent (11 MB) ...'
+    Invoke-WebRequest -UseBasicParsing "https://www.python.org/ftp/python/__PYVER__/python-__PYVER__-embed-$Arch.zip" -OutFile $Zip
+    if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne $Sums[$Arch]) {
+      Remove-Item $Zip
+      throw '1cmd: the Python download does not match its checksum; nothing was installed'
+    }
+    $Tmp = Join-Path $Dir 'python.new'
+    if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
+    Expand-Archive -Path $Zip -DestinationPath $Tmp -Force
+    Remove-Item $Zip
+    if (Test-Path (Join-Path $Dir 'python')) { Remove-Item -Recurse -Force (Join-Path $Dir 'python') }
+    Rename-Item $Tmp 'python'
+  }
+  Invoke-WebRequest -UseBasicParsing "$Hub/agent.py" -OutFile $Agent
+  $ErrorActionPreference = 'Continue'
+  & $Py $Agent join $Hub $Token
+  if ($LASTEXITCODE -ne 0) { return }
+  if ($env:ONECMD_NO_SERVICE -eq '1') { return }
+  # Starts with Windows and may do admin work when you say Yes to the one
+  # prompt; otherwise it runs for this user, from their login on.
+  & $Py $Agent service
+  if ($LASTEXITCODE -eq 0) { Write-Host '1cmd: done. This machine now reports to the hub.' }
+}
+'''
+
+BLOCKED_PS = "Write-Host '1cmd: too many wrong join codes from here. Wait 15 minutes and try again.' -ForegroundColor Red\n"
+EXPIRED_PS = ("Write-Host '1cmd: this join link has expired or was already used. "
+              "Ask the hub owner for a new one.' -ForegroundColor Red\n")
 
 BLOCKED_SCRIPT = ("#!/bin/sh\necho '1cmd: too many wrong join codes from here. "
                   "Wait 15 minutes and try again.' >&2\nexit 1\n")
@@ -137,6 +201,27 @@ EXPIRED_SCRIPT = ("#!/bin/sh\necho '1cmd: this join link has expired or was alre
 def join_script(public_url: str, token: str) -> str:
     return (JOIN_SCRIPT.replace("__HUB__", shlex.quote(public_url.rstrip("/")))
             .replace("__TOKEN__", shlex.quote(token)))
+
+
+def join_script_windows(public_url: str, token: str) -> str:
+    version, sums = PYTHON_WIN
+    text = JOIN_PS.replace("__PYVER__", version)
+    for arch, digest in sums.items():
+        text = text.replace(f"__SUM_{arch}__", digest)
+    return (text.replace("__HUB__", public_url.rstrip("/").replace("'", "''"))
+            .replace("__TOKEN__", token.replace("'", "''")))
+
+
+def wants_powershell(request: Request) -> bool:
+    """`irm <link> | iex` on Windows and `curl <link> | sh` elsewhere use the same link."""
+    return "powershell" in request.headers.get("user-agent", "").lower()
+
+
+def windows_line(line: str | None) -> str | None:
+    """The PowerShell form of a join line (`curl -fsSL <link> | sh`)."""
+    if not line:
+        return None
+    return "irm " + line.split()[2] + " | iex"
 
 
 def current_agent_sha() -> str:
@@ -407,10 +492,13 @@ def create_app(registry: Registry, public_url: str,
             return refused
         kind = (await _json(request)).get("kind")
         if kind == "once":
-            return JSONResponse({"line": hub.join_line(), "minutes": TOKEN_TTL // 60}, headers=_NO_STORE)
+            line = hub.join_line()
+            return JSONResponse({"line": line, "windows": windows_line(line), "minutes": TOKEN_TTL // 60},
+                                headers=_NO_STORE)
         if kind in ("invite", "invite_reset"):
             log.info("dashboard: invite line %s", "replaced" if kind == "invite_reset" else "shown")
-            return JSONResponse({"line": hub.invite_line(reset=kind == "invite_reset"),
+            line = hub.invite_line(reset=kind == "invite_reset")
+            return JSONResponse({"line": line, "windows": windows_line(line),
                                  "approval": registry._invite_approval}, headers=_NO_STORE)
         if kind == "invite_off":
             registry.disable_invite()
@@ -447,12 +535,13 @@ def create_app(registry: Registry, public_url: str,
     @app.get("/j/{token}", response_class=PlainTextResponse)
     async def join_link(token: str, request: Request) -> str:
         origin = _origin(request)
+        ps = wants_powershell(request)
         if guesses.blocked(origin):
-            return BLOCKED_SCRIPT
+            return BLOCKED_PS if ps else BLOCKED_SCRIPT
         if not _TOKEN_RE.match(token) or not registry.link_valid(token):
             guesses.failed(origin)
-            return EXPIRED_SCRIPT
-        return join_script(public_url, token)
+            return EXPIRED_PS if ps else EXPIRED_SCRIPT
+        return join_script_windows(public_url, token) if ps else join_script(public_url, token)
 
     @app.get("/agent.py", response_class=PlainTextResponse)
     async def agent_file() -> str:

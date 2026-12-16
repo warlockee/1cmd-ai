@@ -108,8 +108,23 @@ def find(reg, name: str):
     return m
 
 
-def remote_command(command: str, gpu_idx: list[int]) -> str:
-    return (f"export CUDA_VISIBLE_DEVICES={','.join(map(str, gpu_idx))}; " if gpu_idx else "") + command
+def remote_command(command: str, gpu_idx: list[int], shell: str = "sh", ssh: bool = False) -> str:
+    """*command* with its GPUs chosen, in the machine's own shell.
+
+    Over ssh a Windows machine gets it encoded, as one PowerShell invocation:
+    its ssh server may hand the line to cmd.exe or to PowerShell, and this
+    reads the same in both.  The exit code is that of the last command.
+    """
+    gpus = ",".join(map(str, gpu_idx))
+    if shell not in ("powershell", "pwsh"):
+        return (f"export CUDA_VISIBLE_DEVICES={gpus}; " if gpu_idx else "") + command
+    text = (f"$env:CUDA_VISIBLE_DEVICES = '{gpus}'; " if gpu_idx else "") + command
+    if not ssh:
+        return text
+    import base64
+    script = ("$ProgressPreference = 'SilentlyContinue'\n" + text
+              + "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }")
+    return f"{shell} -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(script.encode("utf-16-le")).decode()
 
 
 def ssh_dest(m: dict) -> str:
@@ -195,7 +210,7 @@ def _pool_cmd(argv: list[str]) -> int:
     text = command[0] if len(command) == 1 else shlex.join(command)
     import subprocess
     import threading
-    proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", ssh_dest(m), remote_command(text, idx)],
+    proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", ssh_dest(m), remote_command(text, idx, m["shell"], ssh=True)],
                             stderr=subprocess.PIPE)
     tail = []
 
@@ -213,7 +228,7 @@ def _pool_cmd(argv: list[str]) -> int:
         return code
     sys.stderr.write(f"1cmd: ssh to {m['name']} failed; running it through the agent instead "
                      f"(1cmd exec). Output comes at the end; limit 600 s.\n")
-    r = agent_exec(m["name"], remote_command(text, idx), 600)
+    r = agent_exec(m["name"], remote_command(text, idx, m["shell"]), 600)
     sys.stdout.write(r.get("output") or "")
     if r.get("exit") is None:
         sys.stderr.write(f"1cmd: {r.get('error') or 'no result'}\n")
