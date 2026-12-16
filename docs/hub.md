@@ -104,8 +104,8 @@ What it does:
   reports it ("sleeps") and the hub says how to turn it off; it is not changed
   for you.
 
-Not there yet for Windows: `1cmd link` (machine to machine), and rsync.
-A task that starts at boot without a stored password cannot use network
+`1cmd link` works to and from Windows machines (to the agent's own account).
+Windows has no rsync; scp works. A task that starts at boot without a stored password cannot use network
 shares or saved Windows credentials.
 
 ### One machine, one entry

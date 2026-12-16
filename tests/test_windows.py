@@ -246,6 +246,26 @@ def test_join_run_restart_update_ssh(tmp_path):
     assert r.returncode == 6 and r.stdout.strip() == "0,1"
     show("sshd_config", "\n".join(run("Get-Content $env:ProgramData\\ssh\\sshd_config -TotalCount 4")[1].splitlines()))
 
+    # 6b. Machine to machine: link (here from the machine to itself, through the hub's relay).
+    from onecmd.hub import peerlink, pool
+    end = dict(next(x for x in pool.snapshot(reg) if x["name"] == m.name), origin="")
+    end["login"] = end["user"]
+
+    def agent_run(name, cmd, timeout):
+        res = broker.submit(m.id, cmd, timeout).result(timeout + 60)
+        return {"exit": res.exit, "output": res.output, "error": res.error}
+    ok, msg = peerlink.link(end, end, reg, agent_run)
+    show("link", msg + "\n" + run("Get-Content $HOME\\.ssh\\config")[1])
+    assert ok, msg
+    code, out = run(f"ssh -o BatchMode=yes {m.name} 'echo linked-ssh'", 120)
+    show("ssh over the link", out)
+    assert code == 0 and "linked-ssh" in out
+    assert peerlink.unlink(end, end, reg, agent_run)[0]
+    assert run(f"ssh -o BatchMode=yes -o ConnectTimeout=20 {m.name} 'echo no'", 120)[0] != 0
+    assert run(fleetkey.install_command(pub, m.inventory["shell"]), 600)[0] == 0      # the hub's own key is still there
+    r = subprocess.run(ssh + ["echo still-in"], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    assert "still-in" in r.stdout, r.stderr
+
     # 7. Forgotten by the hub: the agent and its supervisor stop for good.
     sup = json.loads((base / "supervisor.json").read_text())
     reg.forget(m.name)

@@ -26,12 +26,17 @@ HOME = 'h=${HOME:-$(eval echo ~"$(id -un)")}; umask 077; mkdir -p "$h/.ssh"'
 
 # Runs on <from>: pin the host keys, write the ssh config block, test it.
 CONFIGURE = r'''
-import json, os, pwd, subprocess, sys
+import json, os, subprocess, sys
 a = json.loads(sys.argv[1])
-h = os.environ.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir
-key = os.path.join(h, ".ssh", "id_1cmd_peer")
-kh = os.path.join(h, ".ssh", "known_hosts_1cmd")
-agent = os.path.join(h, ".1cmd", "agent.py")
+h = os.environ.get("HOME") or os.path.expanduser("~")
+os.makedirs(os.path.join(h, ".ssh"), exist_ok=True)
+win = os.name == "nt"
+def path(*parts):                       # ssh on Windows reads / as well, and \\ would need escaping
+    p = os.path.join(h, *parts)
+    return p.replace("\\", "/") if win else p
+def word(p):                            # a path with a space in it, in the ssh config
+    return '"%s"' % p if " " in p else p
+key, kh, agent = path(".ssh", "id_1cmd_peer"), path(".ssh", "known_hosts_1cmd"), path(".1cmd", "agent.py")
 dst, user, alias = a["dst"], a["user"], "1cmd-" + a["dst"]
 def done(**kw):
     print(json.dumps(kw))
@@ -53,13 +58,14 @@ try:
     os.remove(os.path.join(h, ".1cmd", "routes.json"))
 except OSError:
     pass
-proxy = [sys.executable, agent, "connect", dst, "22"] + (["--try", ",".join(a["addrs"])] if a["addrs"] else [])
+python = sys.executable.replace("\\", "/") if win else sys.executable
+proxy = [python, agent, "connect", dst, "22"] + (["--try", ",".join(a["addrs"])] if a["addrs"] else [])
 begin, end = "# 1cmd link: %s (begin)" % dst, "# 1cmd link: %s (end)" % dst
 block = [begin, "Host %s m-%s" % (dst, dst), "    HostName %s" % dst, "    User %s" % user,
-         "    IdentityFile %s" % key, "    IdentitiesOnly yes", "    HostKeyAlias %s" % alias,
-         "    UserKnownHostsFile %s" % kh,
+         "    IdentityFile %s" % word(key), "    IdentitiesOnly yes", "    HostKeyAlias %s" % alias,
+         "    UserKnownHostsFile %s" % word(kh),
          "    StrictHostKeyChecking %s" % ("yes" if a["hostkeys"] else "accept-new"),
-         "    ProxyCommand %s" % " ".join(proxy), end]
+         "    ProxyCommand %s" % " ".join(word(x) for x in proxy), end]
 cfg = os.path.join(h, ".ssh", "config")
 try:
     lines = open(cfg).read().splitlines()
@@ -93,9 +99,9 @@ done(ok=ok, how=(how or ["relay"])[0], host=(how + ["", ""])[1],
 '''
 
 UNCONFIGURE = r'''
-import os, pwd, sys
+import os, sys
 dst = sys.argv[1]
-cfg = os.path.join(os.environ.get("HOME") or pwd.getpwuid(os.getuid()).pw_dir, ".ssh", "config")
+cfg = os.path.join(os.environ.get("HOME") or os.path.expanduser("~"), ".ssh", "config")
 begin, end = "# 1cmd link: %s (begin)" % dst, "# 1cmd link: %s (end)" % dst
 try:
     lines = open(cfg).read().splitlines()
@@ -114,9 +120,53 @@ print("ok")
 '''
 
 
-def _py(script: str, *args: str) -> str:
-    """A shell command running *script* with python3 on the machine."""
-    return "python3 -c " + shlex.quote(script) + "".join(" " + shlex.quote(a) for a in args)
+# Runs on a Windows <from>: its key (made here, so that the empty passphrase is
+# passed the same way by every PowerShell).
+WIN_KEY = r'''
+import os, subprocess, sys
+d = os.path.join(os.path.expanduser("~"), ".ssh")
+os.makedirs(d, exist_ok=True)
+k = os.path.join(d, "id_1cmd_peer")
+if not os.path.exists(k):
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", sys.argv[1], "-f", k],
+                   stdin=subprocess.DEVNULL, check=True)
+print(open(k + ".pub").read().strip())
+'''
+
+# Runs on a Windows <to>: where Windows' ssh server reads this user's keys.
+_WIN_KEYFILE = r"""$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$member = [bool](whoami /groups /fo csv /nh | Select-String -SimpleMatch 'S-1-5-32-544')
+$ssh = Join-Path $env:ProgramData 'ssh'
+$f = if ($member) { Join-Path $ssh 'administrators_authorized_keys' } else { Join-Path $env:USERPROFILE '.ssh\authorized_keys' }
+if ($member -and -not $admin) { 'the agent there has no administrator rights, and Windows keeps the keys of administrators in a file that needs them'; exit 1 }
+"""
+WIN_AUTHORIZE = _WIN_KEYFILE + r"""if (-not (Get-Service sshd -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' })) { 'no ssh server runs there yet (on the hub: .exec <machine> on sets it up)'; exit 1 }
+New-Item -ItemType Directory -Force -Path (Split-Path $f) | Out-Null
+if (-not ((Test-Path $f) -and (Select-String -Path $f -SimpleMatch '__KEY__' -Quiet))) { Add-Content -Path $f -Encoding ascii -Value '__KEY__' }
+if ($member) { icacls.exe $f /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null }
+'ADDRS ' + (([Net.Dns]::GetHostAddresses($env:COMPUTERNAME) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.IPAddressToString }) -join ' ')
+Get-ChildItem (Join-Path $ssh 'ssh_host_*_key.pub') -ErrorAction SilentlyContinue | ForEach-Object { $p = (Get-Content $_.FullName -TotalCount 1).Split(' '); "HOSTKEY $($p[0]) $($p[1])" }
+exit 0
+"""
+WIN_REVOKE = _WIN_KEYFILE + r"""if (Test-Path $f) { $keep = @(Get-Content $f | Where-Object { $_ -ne '__KEY__' }); Set-Content -Path $f -Encoding ascii -Value $keep }
+exit 0
+"""
+
+
+def _win(m: dict) -> bool:
+    return m.get("shell") in ("powershell", "pwsh")
+
+
+def _py(script: str, *args: str, win: bool = False) -> str:
+    """A shell command running *script* with python on the machine (the agent's own on Windows)."""
+    if not win:
+        return "python3 -c " + shlex.quote(script) + "".join(" " + shlex.quote(a) for a in args)
+    import base64
+    b64 = lambda text: base64.b64encode(text.encode()).decode()      # nothing for PowerShell to requote
+    loader = ("import base64,sys;sys.argv=['-c']+[base64.b64decode(a).decode() for a in sys.argv[1:]];"
+              f"exec(base64.b64decode('{b64(script)}').decode())")
+    return ('& (Join-Path $env:USERPROFILE \'.1cmd\\python\\python.exe\') -c "' + loader + '"'
+            + "".join(" " + b64(a) for a in args))
 
 
 def _say(msg: str) -> None:
@@ -132,9 +182,12 @@ def _public(addr: str) -> bool:
 
 
 def link(src: dict, dst: dict, reg, run) -> tuple[bool, str]:
-    r = run(src["name"], f'{HOME}; k="$h/.ssh/id_1cmd_peer"; '
-            f'[ -f "$k" ] || ssh-keygen -q -t ed25519 -N "" -C "1cmd-peer-{src["name"]}" -f "$k" </dev/null; '
-            'cat "$k.pub"', 60)
+    if _win(src):
+        r = run(src["name"], _py(WIN_KEY, f"1cmd-peer-{src['name']}", win=True), 60)
+    else:
+        r = run(src["name"], f'{HOME}; k="$h/.ssh/id_1cmd_peer"; '
+                f'[ -f "$k" ] || ssh-keygen -q -t ed25519 -N "" -C "1cmd-peer-{src["name"]}" -f "$k" </dev/null; '
+                'cat "$k.pub"', 60)
     pub = ((r.get("output") or "").strip().splitlines()[-1:] or [""])[0]
     if r.get("exit") != 0 or not pub.startswith("ssh-"):
         return False, f"could not make a key on {src['name']}: {r.get('error') or r.get('output') or 'no output'}"
@@ -148,10 +201,13 @@ def link(src: dict, dst: dict, reg, run) -> tuple[bool, str]:
         install = f"{sudo}sh -c {shlex.quote(inner)}"
     else:
         install = f'{HOME}; f="$h/.ssh/authorized_keys"; touch "$f"; grep -qxF {q} "$f" || echo {q} >> "$f"'
-    r = run(dst["name"], f'{install} || exit 1; '
-            'a=$(hostname -I 2>/dev/null) || a=$(ifconfig 2>/dev/null | awk \'/inet /{print $2}\'); '
-            'echo "ADDRS" $a; for k in /etc/ssh/ssh_host_*_key.pub; do '
-            '[ -r "$k" ] && echo "HOSTKEY $(cut -d" " -f1,2 "$k")"; done; true', 60)
+    if _win(dst):
+        r = run(dst["name"], WIN_AUTHORIZE.replace("__KEY__", pub.replace("'", "''")), 60)
+    else:
+        r = run(dst["name"], f'{install} || exit 1; '
+                'a=$(hostname -I 2>/dev/null) || a=$(ifconfig 2>/dev/null | awk \'/inet /{print $2}\'); '
+                'echo "ADDRS" $a; for k in /etc/ssh/ssh_host_*_key.pub; do '
+                '[ -r "$k" ] && echo "HOSTKEY $(cut -d" " -f1,2 "$k")"; done; true', 60)
     if r.get("exit") != 0:
         return False, f"could not authorize the key on {dst['name']}: {r.get('error') or r.get('output')}"
     lines = (r.get("output") or "").splitlines()
@@ -163,7 +219,7 @@ def link(src: dict, dst: dict, reg, run) -> tuple[bool, str]:
     hostkeys = [l[8:].strip() for l in lines if l.startswith("HOSTKEY ") and len(l.split()) == 3]
     reg.add_peer_link(src["id"], dst["id"])
     args = json.dumps({"dst": dst["name"], "user": dst["login"], "addrs": addrs, "hostkeys": hostkeys})
-    r = run(src["name"], _py(CONFIGURE, args), 300)
+    r = run(src["name"], _py(CONFIGURE, args, win=_win(src)), 300)
     try:
         res = json.loads((r.get("output") or "").strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -172,16 +228,20 @@ def link(src: dict, dst: dict, reg, run) -> tuple[bool, str]:
         return False, res.get("why") or "failed"
     via = (f"directly, at {res['host']}" if res.get("how") == "direct"
            else "through the hub for now (no direct route between them; it switches by itself when one appears)")
-    return True, (f"Linked. On {src['name']}: `ssh {dst['name']}` logs in to {dst['name']} as {dst['login']}, {via}.\n"
-                  f"scp and rsync work the same way (e.g. rsync -a out/ {dst['name']}:out/).")
+    also = ("scp works the same way (Windows has no rsync)." if _win(src) or _win(dst) else
+            f"scp and rsync work the same way (e.g. rsync -a out/ {dst['name']}:out/).")
+    return True, f"Linked. On {src['name']}: `ssh {dst['name']}` logs in to {dst['name']} as {dst['login']}, {via}.\n{also}"
 
 
 def unlink(src: dict, dst: dict, reg, run) -> tuple[bool, str]:
     reg.remove_peer_link(src["id"], dst["id"])
-    run(src["name"], _py(UNCONFIGURE, dst["name"]), 60)
-    r = run(src["name"], 'h=${HOME:-$(eval echo ~"$(id -un)")}; cat "$h/.ssh/id_1cmd_peer.pub" 2>/dev/null', 30)
+    run(src["name"], _py(UNCONFIGURE, dst["name"], win=_win(src)), 60)
+    r = run(src["name"], "Get-Content (Join-Path $env:USERPROFILE '.ssh\\id_1cmd_peer.pub') -ErrorAction SilentlyContinue"
+            if _win(src) else 'h=${HOME:-$(eval echo ~"$(id -un)")}; cat "$h/.ssh/id_1cmd_peer.pub" 2>/dev/null', 30)
     pub = (r.get("output") or "").strip()
-    if pub.startswith("ssh-"):
+    if pub.startswith("ssh-") and _win(dst):
+        run(dst["name"], WIN_REVOKE.replace("__KEY__", pub.replace("'", "''")), 30)
+    elif pub.startswith("ssh-"):
         q = shlex.quote(pub)
         clean = ('f="$h/.ssh/authorized_keys"; [ -f "$f" ] || exit 0; '
                  f'grep -vxF {q} "$f" > "$f.1cmd"; cat "$f.1cmd" > "$f"; rm -f "$f.1cmd"')
@@ -209,9 +269,8 @@ def do(reg, action: str, a: str, b: str, run) -> tuple[bool, str]:
             return False, f"no machine named {name!r}"
         if action == "link" and not (m["online"] and m["access"]):
             return False, f"{name} is {'offline' if not m['online'] else 'not accepting commands'}"
-        if action == "link" and m["shell"] != "sh":
-            return False, (f"{name} is a Windows machine, and link does not set those up yet. "
-                           f"From the hub, `1cmd ssh {name}` and scp work.")
+        if action == "link" and login and i == 1 and login != m["user"] and _win(m):
+            return False, f"{name} is a Windows machine: link reaches the agent's own account there ({m['user']}) only"
         m["origin"] = origins.get(name, "")
         m["login"] = (login if i == 1 and login else m["user"]) or "root"
         if action == "link" and m["login"] != m["user"] and not m["root"]:

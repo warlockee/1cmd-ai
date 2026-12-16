@@ -2353,11 +2353,46 @@ def test_pool_shows_a_windows_machine_and_link_refuses_it(tmp_path):
     assert snap[a.name]["shell"] == "powershell" and snap[a.name]["root"] == "admin"
     assert snap[b.name]["shell"] == "sh"
     assert "erik+admin" in pool.table(list(snap.values()))
-    ok, msg = peerlink.do(reg, "link", b.name, a.name, lambda *x: {"exit": 1})
+    ok, msg = peerlink.do(reg, "link", b.name, "other@" + a.name, lambda *x: {"exit": 1})
     assert not ok and "Windows machine" in msg
+    # Linking to and from Windows: each side is spoken to in its own shell.
+    sent = []
+
+    def run(name, cmd, timeout):
+        sent.append((name, cmd))
+        if "ssh-keygen" in cmd or "base64" in cmd and len(sent) == 1:
+            return {"exit": 0, "output": "ssh-ed25519 AAAApeer 1cmd-peer-x\n"}
+        if "ADDRS" in cmd:
+            return {"exit": 0, "output": "ADDRS 192.168.1.9\nHOSTKEY ssh-ed25519 AAAAhost\n"}
+        return {"exit": 0, "output": json.dumps({"ok": True, "how": "relay", "host": ""}) + "\n"}
+    ok, msg = peerlink.do(reg, "link", a.name, b.name, run)
+    assert ok and "Windows has no rsync" in msg, msg
+    assert sent[0][0] == a.name and sent[0][1].startswith("& (Join-Path $env:USERPROFILE '.1cmd\\python\\python.exe') -c ")
+    assert sent[1][0] == b.name and "hostname -I" in sent[1][1]
+    assert sent[2][0] == a.name and sent[2][1].startswith("& (Join-Path")
+    del sent[:]
+    ok, msg = peerlink.do(reg, "link", b.name, a.name, run)
+    assert ok, msg
+    assert "ssh-keygen" in sent[0][1] and sent[1][0] == a.name and "administrators_authorized_keys" in sent[1][1]
+    assert "AAAApeer" in sent[1][1] and sent[2][1].startswith("python3 -c ")
     for code in ("no-task", "login-only"):
         assert "agent.py service" in risk_text(code) and "python3" not in risk_text(code)
     assert "powercfg" in risk_text("sleeps")
+
+
+def test_link_scripts_run_with_any_python(tmp_path):
+    """What link sends a Windows machine is one python line with no quoting left to PowerShell."""
+    import base64
+    import re
+    from onecmd.hub import peerlink
+    cmd = peerlink._py("import sys\nprint('got', sys.argv[1:])", 'a "quoted" $arg', "second", win=True)
+    loader = re.search(r'-c "(.*?)"', cmd).group(1)
+    args = cmd.rsplit('"', 1)[1].split()
+    r = subprocess.run([sys.executable, "-c", loader] + args, capture_output=True, text=True)
+    assert r.stdout.strip() == "got ['a \"quoted\" $arg', 'second']", r.stderr
+    assert '"' not in loader and "$" not in loader and "`" not in loader
+    for script in (peerlink.CONFIGURE, peerlink.UNCONFIGURE, peerlink.WIN_KEY):
+        compile(script, "s", "exec")
 
 
 def test_agent_windows_pieces_load_everywhere():
