@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2-hub, windows-native]
   pull_request:
 
 jobs:
@@ -25,3 +25,29 @@ jobs:
 
       - name: Run tests with coverage
         run: pytest --cov=onecmd --cov-report=term-missing --cov-fail-under=35
+
+  windows:
+    # The machine agent on real Windows: join line, commands, the scheduled
+    # task, self-update, ssh.  windows-2022 has no ssh server (the hub installs
+    # it); newer images come with one.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install ".[dev]"
+
+      - name: Windows agent, end to end
+        env:
+          ONECMD_WINDOWS_E2E: "1"
+        run: pytest tests/test_windows.py -v -s -p no:cacheprovider
