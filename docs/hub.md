@@ -341,6 +341,12 @@ so an agent (or you) can see what is free and run on a chosen machine.
 Usage is as of each machine's last check-in (every 30 s). There is no scheduler
 on purpose: you, or the agent you instruct, name the machine and the GPUs.
 
+GPUs are NVIDIA cards (read with `nvidia-smi`) and AMD cards with 2 GB of their
+own memory or more (read from the `amdgpu` driver on Linux, from DirectX and the
+performance counters on Windows; no AMD tool is needed). An AMD card has no
+temperature on Windows. `--gpu` only sets `CUDA_VISIBLE_DEVICES`, which NVIDIA
+and ROCm programs read; other AMD programs choose their card themselves.
+
 The hub registers the MCP server with Claude Code on its own host. For any
 other MCP client on the hub, the command is `~/.1cmd/venv/bin/1cmd mcp`. Each
 session folder gets a `CLAUDE.md` and an `AGENTS.md` describing these commands.

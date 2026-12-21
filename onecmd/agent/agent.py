@@ -33,6 +33,7 @@ import http.client
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import signal
@@ -43,7 +44,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.15"
+VERSION = "0.16"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -94,7 +95,74 @@ def _os_name():
     return "%s %s" % (platform.system(), platform.release())
 
 
+# AMD cards have no tool that is always there, so the agent reads the system itself:
+# the amdgpu driver's files on Linux, the registry and performance counters on Windows.
+AMD = 0x1002
+MIN_VRAM_MB = 2048            # below this it is the graphics inside a CPU, not a card to give work to
+_pci_names = {}
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _int(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pci_name(slot, device):
+    """'AMD Radeon RX 7600' from lspci's 'Navi 33 [Radeon RX 7600/7600 XT/...]'."""
+    if slot not in _pci_names:
+        fields = re.findall(r'"([^"]*)"', _run(["lspci", "-mm", "-s", slot]) if shutil.which("lspci") else "")
+        inside = re.search(r"\[([^\]]+)\]", fields[2]) if len(fields) > 2 else None
+        _pci_names[slot] = "AMD " + (inside.group(1).split("/")[0].strip() if inside
+                                     else "Radeon " + device.replace("0x", ""))
+    return _pci_names[slot]
+
+
+def _amd_linux(root="/sys/class/drm"):
+    cards = []
+    for d in glob.glob(os.path.join(root, "card*")):
+        n = _int(os.path.basename(d)[4:])              # card0, not card0-HDMI-A-1
+        dev = os.path.join(d, "device")
+        total = (_int(_read(os.path.join(dev, "mem_info_vram_total"))) or 0) // 2 ** 20
+        try:
+            vendor = int(_read(os.path.join(dev, "vendor")), 16)
+        except ValueError:
+            vendor = 0
+        if n is None or vendor != AMD or total < MIN_VRAM_MB:
+            continue
+        used = _int(_read(os.path.join(dev, "mem_info_vram_used")))
+        temp = next((_int(_read(t)) for t in sorted(glob.glob(os.path.join(dev, "hwmon", "hwmon*", "temp1_input")))), None)
+        cards.append((n, {"name": _pci_name(os.path.basename(os.path.realpath(dev)), _read(os.path.join(dev, "device"))),
+                          "vram_mb": total, "util": _int(_read(os.path.join(dev, "gpu_busy_percent"))),
+                          "mem_used_mb": used // 2 ** 20 if used is not None else None,
+                          "temp_c": temp // 1000 if temp is not None else None}))
+    return [c for _, c in sorted(cards, key=lambda x: x[0])]
+
+
+def _amd(usage=False):
+    """AMD graphics cards here: name, vram_mb and (with *usage*) util, mem_used_mb, temp_c."""
+    try:
+        if WIN:
+            return _amd_windows(usage)
+        return _amd_linux() if sys.platform.startswith("linux") else []
+    except Exception:                                   # a driver's odd file must not stop the check-in
+        return []
+
+
 def _gpus():
+    return _nvidia_gpus() + [{"name": c["name"], "vram_mb": c["vram_mb"], "vendor": "amd"} for c in _amd()]
+
+
+def _nvidia_gpus():
     if not shutil.which("nvidia-smi"):
         return []
     out = _run(["nvidia-smi", "--query-gpu=name,memory.total",
@@ -223,6 +291,14 @@ def _mem_used_mb():
 
 
 def _gpu_metrics():
+    out = _nvidia_metrics()
+    for c in _amd(usage=True):                          # after NVIDIA's, in the order of the inventory
+        out.append({"index": len(out), "util": c["util"], "mem_used_mb": c["mem_used_mb"],
+                    "mem_total_mb": c["vram_mb"], "temp_c": c["temp_c"]})
+    return out
+
+
+def _nvidia_metrics():
     if not shutil.which("nvidia-smi"):
         return []
     out = _run(["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu",
@@ -629,6 +705,98 @@ def cmd_service():
 # "root" is a task that was registered with administrator rights.
 
 TASK = "1cmd agent"
+
+
+_pdh = {}
+
+
+def _win_counters(path):
+    """{instance: value} of a wildcard performance counter (a rate is since the previous call), or None."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Value(ctypes.Structure):
+        _fields_ = [("status", wintypes.DWORD), ("value", ctypes.c_double)]
+
+    class Item(ctypes.Structure):
+        _fields_ = [("name", ctypes.c_wchar_p), ("v", Value)]
+    pdh = ctypes.windll.pdh
+    H, D = ctypes.c_void_p, wintypes.DWORD
+    for fn, args in (("PdhOpenQueryW", [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(H)]),
+                     ("PdhAddEnglishCounterW", [H, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(H)]),
+                     ("PdhCollectQueryData", [H]),
+                     ("PdhGetFormattedCounterArrayW", [H, D, ctypes.POINTER(D), ctypes.POINTER(D), ctypes.c_void_p])):
+        getattr(pdh, fn).argtypes, getattr(pdh, fn).restype = args, D
+    if path not in _pdh:
+        q, c = H(), H()
+        if pdh.PdhOpenQueryW(None, None, ctypes.byref(q)) or pdh.PdhAddEnglishCounterW(q, path, None, ctypes.byref(c)):
+            return None
+        _pdh[path] = (q, c)
+    q, c = _pdh[path]
+    if pdh.PdhCollectQueryData(q):
+        return {}                                       # no such instance right now
+    size, count = D(0), D(0)
+    fmt = 0x200 | 0x8000                                # a double, not capped at 100
+    if pdh.PdhGetFormattedCounterArrayW(c, fmt, ctypes.byref(size), ctypes.byref(count), None) != 0x800007D2:
+        return {}                                       # a rate has nothing to say on its first reading
+    buf = ctypes.create_string_buffer(size.value)
+    if pdh.PdhGetFormattedCounterArrayW(c, fmt, ctypes.byref(size), ctypes.byref(count), buf):
+        return {}
+    out = {}
+    items = ctypes.cast(buf, ctypes.POINTER(Item))
+    for i in range(count.value):
+        if items[i].v.status in (0, 1):                 # valid data, new data
+            out[items[i].name] = out.get(items[i].name, 0.0) + items[i].v.value
+    return out
+
+
+def _luid(instance):
+    m = re.search(r"luid_0x([0-9a-f]+)_0x([0-9a-f]+)", instance.lower())
+    return (int(m.group(1), 16) << 32 | int(m.group(2), 16)) if m else None
+
+
+def _win_gpu_load(samples):
+    """{adapter: percent} from the GPU Engine counter: per engine the sum over processes, per card the busiest engine."""
+    engines = {}
+    for name, value in (samples or {}).items():
+        eng = re.search(r"_(eng_\d+)", name.lower())
+        key = (_luid(name), eng.group(1) if eng else "")
+        engines[key] = engines.get(key, 0.0) + value
+    load = {}
+    for (luid, _), value in engines.items():
+        load[luid] = max(load.get(luid, 0.0), value)
+    return {luid: min(100, int(round(v))) for luid, v in load.items()}
+
+
+def _win_adapters():
+    """What DirectX knows of the display adapters: (luid, vendor, name, dedicated MB); luid 0 is one no longer there."""
+    import winreg
+    out = []
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\DirectX") as top:
+        for i in range(winreg.QueryInfoKey(top)[0]):
+            try:
+                with winreg.OpenKey(top, winreg.EnumKey(top, i)) as k:
+                    get = lambda name: winreg.QueryValueEx(k, name)[0]
+                    out.append((int(get("AdapterLuid")), int(get("VendorId")), str(get("Description")),
+                                int(get("DedicatedVideoMemory")) // 2 ** 20))
+            except (OSError, ValueError, TypeError):
+                continue
+    return sorted(out)
+
+
+def _amd_windows(usage, adapters=None, counters=None):
+    adapters = _win_adapters() if adapters is None else adapters
+    counters = counters or _win_counters
+    mem = counters(r"\GPU Adapter Memory(*)\Dedicated Usage")
+    here = None if mem is None else {_luid(n): v for n, v in mem.items()}
+    load = _win_gpu_load(counters(r"\GPU Engine(*)\Utilization Percentage")) if usage else {}
+    cards = []
+    for luid, vendor, name, total in adapters:
+        if vendor != AMD or total < MIN_VRAM_MB or not luid or (here is not None and luid not in here):
+            continue
+        cards.append({"name": name, "vram_mb": total, "util": load.get(luid),
+                      "mem_used_mb": int(here[luid]) // 2 ** 20 if here else None, "temp_c": None})
+    return cards
 
 
 def _win_elevated():

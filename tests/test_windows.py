@@ -59,6 +59,21 @@ def test_inventory_and_metrics():
     assert "system32" in env["PATH"].lower() and env.get("USERNAME") != "SYSTEM"
 
 
+def test_performance_counters_and_display_adapters():
+    """What the agent reads AMD cards with works on this Windows, with or without such a card."""
+    agent = _agent("agent_counters")
+    cpu = r"\Processor(*)\% Processor Time"
+    assert isinstance(agent._win_counters(cpu), dict)          # a rate: it may have nothing on its first reading
+    time.sleep(1)
+    again = agent._win_counters(cpu)
+    assert "_Total" in again and 0 <= again["_Total"] <= 100, again
+    assert agent._win_counters(r"\No Such Object(*)\Nothing") is None
+    adapters = agent._win_adapters()
+    print("adapters:", adapters, "amd:", agent._amd(usage=True))
+    assert isinstance(adapters, list) and all(len(a) == 4 for a in adapters)
+    assert [g["index"] for g in agent._gpu_metrics()] == list(range(len(agent._gpus())))
+
+
 @pytest.mark.parametrize("shell", ["powershell", "pwsh"])
 def test_commands_in_both_powershells(shell, monkeypatch):
     """Exit codes, output and timeouts mean the same in Windows PowerShell 5.1 and PowerShell 7."""

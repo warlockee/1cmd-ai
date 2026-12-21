@@ -1601,6 +1601,10 @@ def test_auto_names():
     assert gpu_short("NVIDIA RTX PRO 6000 Blackwell Server Edition") == "p6k"
     assert gpu_short("NVIDIA GeForce RTX 4090") == "4090"
     assert gpu_short("NVIDIA L40S") == "l40s"
+    assert gpu_short("AMD Radeon RX 7600 XT") == "7600xt"
+    assert gpu_short("AMD Radeon RX 7900 XTX") == "7900xtx"
+    assert gpu_short("AMD Radeon RX 6800") == "6800"
+    assert gpu_short("AMD Radeon PRO W7900") == "w7900"
     assert gpu_short("NVIDIA B200") == "b200"
     g = lambda n, k: [{"name": n, "vram_mb": 1}] * k
     assert auto_name({"gpus": g("NVIDIA RTX PRO 6000 Blackwell", 2), "cloud_region": "us-east-2"}) == "us-p6kx2"
@@ -2050,6 +2054,84 @@ def _load_agent(name="agent_under_test"):
     agent = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(agent)
     return agent
+
+
+def _drm_card(root, n, slot, vendor, total_mb, used_mb=0, busy=0, temp=None):
+    dev = root / "devices" / slot
+    dev.mkdir(parents=True)
+    for name, value in (("vendor", vendor), ("device", "0x7480"), ("mem_info_vram_total", total_mb * 2 ** 20),
+                        ("mem_info_vram_used", used_mb * 2 ** 20), ("gpu_busy_percent", busy)):
+        (dev / name).write_text(f"{value}\n")
+    if temp is not None:
+        (dev / "hwmon" / "hwmon3").mkdir(parents=True)
+        (dev / "hwmon" / "hwmon3" / "temp1_input").write_text(f"{temp * 1000}\n")
+    (root / f"card{n}").mkdir()
+    (root / f"card{n}" / "device").symlink_to(dev)
+    (root / f"card{n}-HDMI-A-1").mkdir()                 # a connector, not a card
+
+
+def test_agent_reads_amd_cards_from_the_linux_driver(tmp_path, monkeypatch):
+    """AMD cards have no nvidia-smi: the agent reads the amdgpu driver's own files."""
+    agent = _load_agent("agent_amd_linux")
+    _drm_card(tmp_path, 0, "0000:00:02.0", "0x8086", 0)                    # Intel graphics: not listed
+    _drm_card(tmp_path, 10, "0000:0a:00.0", "0x1002", 24560, used_mb=20000, busy=97, temp=71)
+    _drm_card(tmp_path, 2, "0000:03:00.0", "0x1002", 16368, used_mb=812, busy=3)
+    _drm_card(tmp_path, 1, "0000:05:00.0", "0x1002", 512)                  # the graphics inside a Ryzen: not listed
+    (tmp_path / "version").write_text("drm 1.1.0\n")
+    agent._pci_names.update({"0000:0a:00.0": "AMD Radeon RX 7900 XTX"})
+    monkeypatch.setattr(agent.shutil, "which", lambda name: None)           # no lspci, no nvidia-smi
+    cards = agent._amd_linux(str(tmp_path))
+    assert cards == [
+        {"name": "AMD Radeon 7480", "vram_mb": 16368, "util": 3, "mem_used_mb": 812, "temp_c": None},
+        {"name": "AMD Radeon RX 7900 XTX", "vram_mb": 24560, "util": 97, "mem_used_mb": 20000, "temp_c": 71}]
+    # lspci's line gives the name people know.
+    monkeypatch.setattr(agent.shutil, "which", lambda name: "/usr/bin/lspci" if name == "lspci" else None)
+    monkeypatch.setattr(agent, "_run", lambda cmd, timeout=10: '03:00.0 "VGA compatible controller" "Advanced Micro '
+                        'Devices, Inc. [AMD/ATI]" "Navi 33 [Radeon RX 7600/7600 XT/7600M XT]" -rc0 "Sapphire" "Device 1"\n')
+    agent._pci_names.clear()
+    assert agent._pci_name("0000:03:00.0", "0x7480") == "AMD Radeon RX 7600"
+    # In the inventory and the usage report they follow NVIDIA's cards, with the same order in both.
+    monkeypatch.setattr(agent, "_amd", lambda usage=False: cards)
+    monkeypatch.setattr(agent, "_nvidia_gpus", lambda: [{"name": "NVIDIA L4", "vram_mb": 23034}])
+    monkeypatch.setattr(agent, "_nvidia_metrics", lambda: [{"index": 0, "util": 0, "mem_used_mb": 1, "mem_total_mb": 23034, "temp_c": 30}])
+    assert [g.get("vendor") for g in agent._gpus()] == [None, "amd", "amd"]
+    assert [(g["index"], g["mem_total_mb"], g["util"]) for g in agent._gpu_metrics()] == [(0, 23034, 0), (1, 16368, 3), (2, 24560, 97)]
+    # A driver file that reads oddly never stops the check-in.
+    monkeypatch.undo()
+    monkeypatch.setattr(agent, "_amd_linux", lambda: 1 / 0)
+    monkeypatch.setattr(agent.sys, "platform", "linux")
+    assert agent._amd() == []
+
+
+def test_agent_reads_amd_cards_from_windows_counters():
+    """On Windows: DirectX's registry entries name the cards, the performance counters say which are there and how busy."""
+    agent = _load_agent("agent_amd_windows")
+    adapters = [(0, 0x10de, "NVIDIA GeForce RTX 2080", 7989),               # taken out of the machine: no luid
+                (0x8950, 0x1002, "AMD Radeon RX 7600 XT", 16344),
+                (0x9000, 0x1002, "AMD Radeon(TM) Graphics", 512),            # inside the CPU
+                (0x1_0000_0001, 0x1002, "AMD Radeon RX 7900 XTX", 24560),
+                (0x7777, 0x1002, "AMD Radeon RX 6800", 16000),               # known to DirectX, absent from the counters
+                (0xae34, 0x1414, "Microsoft Basic Render Driver", 0)]
+    samples = {r"\GPU Adapter Memory(*)\Dedicated Usage": {
+                   "luid_0x00000000_0x00008950_phys_0": 5588 * 2 ** 20, "luid_0x00000001_0x00000001_phys_0": 0.0,
+                   "luid_0x00000000_0x0000ae34_phys_0": 0.0},
+               r"\GPU Engine(*)\Utilization Percentage": {
+                   "pid_4_luid_0x00000000_0x00008950_phys_0_eng_2_engtype_Compute 0": 11.0,
+                   "pid_9_luid_0x00000000_0x00008950_phys_0_eng_2_engtype_Compute 0": 7.2,
+                   "pid_9_luid_0x00000000_0x00008950_phys_0_eng_0_engtype_3D": 4.0,
+                   "pid_9_luid_0x00000001_0x00000001_phys_0_eng_0_engtype_3D": 250.0}}
+    asked = []
+    counters = lambda path: asked.append(path) or samples[path]
+    assert agent._amd_windows(True, adapters, counters) == [
+        {"name": "AMD Radeon RX 7600 XT", "vram_mb": 16344, "util": 18, "mem_used_mb": 5588, "temp_c": None},
+        {"name": "AMD Radeon RX 7900 XTX", "vram_mb": 24560, "util": 100, "mem_used_mb": 0, "temp_c": None}]
+    # The inventory does not read the load: that counter is a rate since the last reading, which is the usage report's.
+    asked.clear()
+    assert [c["util"] for c in agent._amd_windows(False, adapters, counters)] == [None, None]
+    assert asked == [r"\GPU Adapter Memory(*)\Dedicated Usage"]
+    # Counters that cannot be opened: the cards DirectX has a luid for are still listed, without usage.
+    cards = agent._amd_windows(True, adapters, lambda path: None)
+    assert [(c["name"], c["mem_used_mb"], c["util"]) for c in cards][0] == ("AMD Radeon RX 7600 XT", None, None) and len(cards) == 3
 
 
 def test_link_sets_up_keys_on_both_ends(tmp_path):

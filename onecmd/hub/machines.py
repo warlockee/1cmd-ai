@@ -84,8 +84,11 @@ _GPU_MODEL = re.compile(r"\b([A-Z]{1,2}\d{2,4}[A-Z]?)\b")
 
 
 def gpu_short(model: str) -> str:
-    """'NVIDIA H100 80GB HBM3' -> 'h100', 'NVIDIA RTX PRO 6000 Blackwell ...' -> 'p6k'."""
-    m = model.upper().replace("NVIDIA", "").replace("GEFORCE", "")
+    """'NVIDIA H100 80GB HBM3' -> 'h100', 'NVIDIA RTX PRO 6000 Blackwell ...' -> 'p6k', 'AMD Radeon RX 7600 XT' -> '7600xt'."""
+    m = model.upper().replace("NVIDIA", "").replace("GEFORCE", "").replace("AMD", "").replace("RADEON", "")
+    rx = re.search(r"\bRX\s+(\d{3,4})\s*(XTX|XT)?\b", m)
+    if rx:
+        return rx.group(1) + (rx.group(2) or "").lower()
     pro = re.search(r"RTX\s+PRO\s+(\d)000", m)
     if pro:
         return f"p{pro.group(1)}k"
