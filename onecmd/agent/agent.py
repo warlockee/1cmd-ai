@@ -44,7 +44,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.16"
+VERSION = "0.17"
 STATE = os.path.join(os.path.expanduser("~"), ".1cmd", "agent.json")
 NO_EXEC = os.path.join(os.path.expanduser("~"), ".1cmd", "no-exec")
 MAX_OUTPUT = 16000
@@ -156,6 +156,13 @@ def _amd(usage=False):
         return _amd_linux() if sys.platform.startswith("linux") else []
     except Exception:                                   # a driver's odd file must not stop the check-in
         return []
+
+
+def _wsl_path(lib="/usr/lib/wsl/lib"):
+    """WSL keeps nvidia-smi in a directory only login shells have on PATH; add it, for the commands run here too."""
+    path = os.environ.get("PATH", "")
+    if not WIN and os.path.isfile(os.path.join(lib, "nvidia-smi")) and lib not in path.split(":"):
+        os.environ["PATH"] = (path + ":" if path else "") + lib
 
 
 def _gpus():
@@ -1607,6 +1614,7 @@ def cmd_run(once=False):
 
 
 def main(argv):
+    _wsl_path()
     if len(argv) == 4 and argv[1] == "join":
         return cmd_join(argv[2], argv[3])
     if len(argv) >= 3 and argv[1] == "connect":

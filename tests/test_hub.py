@@ -2103,6 +2103,25 @@ def test_agent_reads_amd_cards_from_the_linux_driver(tmp_path, monkeypatch):
     assert agent._amd() == []
 
 
+def test_agent_finds_nvidia_smi_under_wsl(tmp_path, monkeypatch):
+    """A service in WSL has no /usr/lib/wsl/lib on its PATH, and that is where nvidia-smi is."""
+    agent = _load_agent("agent_wsl")
+    lib = tmp_path / "wsl"
+    lib.mkdir()
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    agent._wsl_path(str(lib))                                # not WSL, or no NVIDIA driver on its Windows
+    assert os.environ["PATH"] == "/usr/bin:/bin"
+    smi = lib / "nvidia-smi"
+    smi.write_text("#!/bin/sh\necho 'NVIDIA TITAN V, 12288'\necho 'NVIDIA GeForce RTX 2080, 8192'\n")
+    smi.chmod(0o755)
+    agent._wsl_path(str(lib))
+    agent._wsl_path(str(lib))
+    assert os.environ["PATH"] == f"/usr/bin:/bin:{lib}"       # last, and once
+    assert agent._nvidia_gpus() == [{"name": "NVIDIA TITAN V", "vram_mb": 12288},
+                                    {"name": "NVIDIA GeForce RTX 2080", "vram_mb": 8192}]
+    assert str(lib) in agent._login_env()["PATH"]
+
+
 def test_agent_reads_amd_cards_from_windows_counters():
     """On Windows: DirectX's registry entries name the cards, the performance counters say which are there and how busy."""
     agent = _load_agent("agent_amd_windows")
